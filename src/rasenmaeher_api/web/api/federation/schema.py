@@ -49,6 +49,12 @@ class FederationRequest(BaseModel):
         return self.hostname.split(".")[0].replace("-", "_")
 
 
+class FederationTrustRequest(FederationRequest):
+    """Authorize data flow for the local default group."""
+
+    direction: Literal["INBOUND", "OUTBOUND", "BOTH"] = "BOTH"
+
+
 class FederationTrustResponse(BaseModel):
     """Verified local CA and group configuration."""
 
@@ -61,14 +67,6 @@ class FederationTrustResponse(BaseModel):
     ca_fingerprint: str = Field(pattern=r"^(?:[0-9A-F]{2}:){31}[0-9A-F]{2}$")
     group: Literal["default"]
     directions: list[Literal["INBOUND", "OUTBOUND"]]
-
-    @field_validator("directions")
-    @classmethod
-    def both_directions(cls, value: list[Literal["INBOUND", "OUTBOUND"]]) -> list[Literal["INBOUND", "OUTBOUND"]]:
-        """A successful trust response must confirm both directions."""
-        if value != ["INBOUND", "OUTBOUND"]:
-            raise ValueError("Both default group directions are required")
-        return value
 
 
 class FederationOutgoingResponse(BaseModel):

@@ -14,7 +14,7 @@ from rasenmaeher_api.db.errors import DBError, TokenReuse
 from rasenmaeher_api.db.nonces import SeenToken
 from rasenmaeher_api.rmsettings import RMSettings
 
-from ..federation.schema import FederationRequest, normalize_peer
+from ..federation.schema import FederationRequest, FederationTrustRequest, normalize_peer
 from ..utils.auditcontext import build_audit_extra
 
 LOGGER = logging.getLogger(__name__)
@@ -115,6 +115,11 @@ async def authorize_federation(
                 or normalize_peer(claims["remote_base"]) != peer.remote_base
             ):
                 raise ValueError("Wrong peer")
+            if (
+                isinstance(peer, FederationTrustRequest)
+                and claims.get("federation_direction", "BOTH") != peer.direction
+            ):
+                raise ValueError("Wrong federation direction")
             if not isinstance(claims.get("nonce"), str):
                 raise TypeError("Missing nonce")
             nonce = str(UUID(claims["nonce"]))
@@ -144,3 +149,13 @@ async def authorize_federation(
     except HTTPException as exc:
         audit_federation(request, peer, error=exc)
         raise
+
+
+async def authorize_trust(
+    peer: FederationTrustRequest,
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(FEDERATION_BEARER),
+) -> FederationTrustRequest:
+    """Bind the direction in the trust body before consuming the nonce."""
+    await authorize_federation(peer, request, credentials)
+    return peer
