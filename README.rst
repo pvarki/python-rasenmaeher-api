@@ -351,7 +351,7 @@ The first label must fit TAK's 30-character display-name limit. Cross-domain
 peers are allowed.
 
 Both deployments must trust the other's CA. Direction describes traffic for the
-local TAK ``default`` group:
+local TAK ``default`` group.
 
 * For data from A to B, call trust on A with B as ``remote_base`` and
   ``direction: OUTBOUND``. Call trust on B with A as ``remote_base`` and
@@ -367,6 +367,7 @@ Use multikeyjwt 1.8 or later to issue a fresh token for each request::
     from uuid import uuid4
     from multikeyjwt import Issuer
 
+    body = {"remote_base": "fast-flounder.solution.dev.pvarki.fi", "direction": "OUTBOUND"}
     token = Issuer.singleton().issue(
         {
             "iss": "federation-orchestrator",
@@ -374,8 +375,8 @@ Use multikeyjwt 1.8 or later to issue a fresh token for each request::
             "aud": "rasenmaeher:tak-federation:localmaeher.dev.pvarki.fi",
             "nonce": str(uuid4()),
             "federation_action": "trust",
-            "federation_direction": "OUTBOUND",
-            "remote_base": "fast-flounder.solution.dev.pvarki.fi",
+            "federation_direction": body["direction"],
+            "remote_base": body["remote_base"],
         },
         lifetime=60,
     )
@@ -395,9 +396,9 @@ Clocks must be synchronized; verification uses zero clock leeway. The signed
 action must match the route, and the canonical signed peer must match the body,
 including any nondefault HTTPS port. For trust, the signed
 ``federation_direction`` claim must match the effective body direction. Only an
-absent claim defaults to ``BOTH``. The example authorizes a trust body with
-``direction: OUTBOUND``. Browser cookies and ordinary session tokens cannot
-authorize these routes.
+absent claim defaults to ``BOTH``. Omit ``federation_direction`` entirely from
+outgoing tokens, including when either peer has one-way trust. Browser cookies
+and ordinary session tokens cannot authorize these routes.
 
 Every nonce is a UUID, normalized before consumption in the existing database.
 Replays and concurrent duplicate requests are rejected before dispatch. After
@@ -408,8 +409,10 @@ retry safe.
 RMAPI synchronously calls only manifest product ``tak`` using its product mTLS
 identity, a fixed internal federation path, no redirects and a 30-second budget.
 It never forwards the external JWT. Deploy takrmapi with direction support
-before upgrading RMAPI. For legacy trust bodies that omit direction, RMAPI sends
-the original body to the product. Local development HTTPS uses port 4439 and the
+before upgrading RMAPI. For compatibility with older deployments, use the
+legacy two-way request by omitting direction in both the trust body and token.
+RMAPI forwards an explicit body direction, including ``BOTH``, so those requests
+require an upgraded takrmapi. Local development HTTPS uses port 4439 and the
 development CA. Use a verified CA bundle when calling it.
 
 HTTP 200 confirms a validated configuration readback, including no-ops;
@@ -424,7 +427,9 @@ Failures use ``detail`` with ``code``, ``stage``, ``message`` and
 404 when TAK is absent, 409 for prerequisite/configuration conflicts, 502 for
 upstream or invalid responses, 503 for unavailable local resources/lock state,
 and 504 for timeouts. A timeout may follow a successful write. Verified actor,
-issuer, operation, peer, nonce and result are audited without logging the JWT.
+issuer, operation, peer, nonce and result are audited. Trust audits also record
+the validated body direction. The replay record includes the authorized trust
+direction. Audits omit the encoded JWT.
 
 Upgrading to multikeyjwt 1.8 also changes existing authentication: any
 Authorization header takes precedence over cookies, including invalid/empty

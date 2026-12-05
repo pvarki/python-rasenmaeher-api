@@ -32,24 +32,24 @@ def federation_error(
 
 
 def audit_federation(request: Request, peer: FederationRequest | None, *, error: HTTPException | None = None) -> None:
-    """Attribute only cryptographically verified claims, never the encoded token."""
+    """Audit the validated trust request and cryptographically verified attribution."""
     claims = getattr(request.state, "jwt", None) or {}
     fields = {name: value[:256] for name in ("iss", "sub", "nonce") if isinstance(value := claims.get(name), str)}
     detail = cast(dict[str, Any], error.detail) if error else {}
-    LOGGER.audit(  # type: ignore[attr-defined]
-        "TAK federation request",
-        extra=build_audit_extra(
-            action=f"tak_federation_{request.url.path.rsplit('/', 1)[-1]}",
-            outcome="failure" if error else "success",
-            actor=fields.get("sub", "unknown"),
-            target=peer.remote_base if peer else None,
-            request=request,
-            issuer=fields.get("iss"),
-            nonce=fields.get("nonce"),
-            stage=detail.get("stage", "verify"),
-            error_code=detail.get("code"),
-        ),
+    extra = build_audit_extra(
+        action=f"tak_federation_{request.url.path.rsplit('/', 1)[-1]}",
+        outcome="failure" if error else "success",
+        actor=fields.get("sub", "unknown"),
+        target=peer.remote_base if peer else None,
+        request=request,
+        issuer=fields.get("iss"),
+        nonce=fields.get("nonce"),
+        stage=detail.get("stage", "verify"),
+        error_code=detail.get("code"),
     )
+    if isinstance(peer, FederationTrustRequest):
+        extra["direction"] = peer.direction
+    LOGGER.audit("TAK federation request", extra=extra)  # type: ignore[attr-defined]
 
 
 def local_deployment_dns() -> str:
@@ -99,6 +99,10 @@ async def authorize_federation(
                 403, "invalid_federation_token", "authorize", "Invalid or expired federation token"
             ) from exc
         request.state.jwt = claims
+        operation = request.url.path.rsplit("/", 1)[-1]
+        direction = None
+        if operation == "trust":
+            direction = peer.direction if isinstance(peer, FederationTrustRequest) else "BOTH"
         try:
             if any(not isinstance(claims.get(name), str) or not claims[name].strip() for name in ("iss", "sub")):
                 raise ValueError("Missing attribution")
@@ -108,18 +112,17 @@ async def authorize_federation(
                 raise ValueError("Expected integer timestamps")
             if not claims["iat"] <= claims["nbf"] < claims["exp"] or claims["exp"] - claims["iat"] > 300:
                 raise ValueError("Invalid token lifetime")
-            if claims.get("federation_action") != request.url.path.rsplit("/", 1)[-1]:
+            if claims.get("federation_action") != operation:
                 raise ValueError("Wrong operation")
             if (
                 not isinstance(claims.get("remote_base"), str)
                 or normalize_peer(claims["remote_base"]) != peer.remote_base
             ):
                 raise ValueError("Wrong peer")
-            if (
-                isinstance(peer, FederationTrustRequest)
-                and claims.get("federation_direction", "BOTH") != peer.direction
-            ):
+            if direction is not None and claims.get("federation_direction", "BOTH") != direction:
                 raise ValueError("Wrong federation direction")
+            if operation == "outgoing" and "federation_direction" in claims:
+                raise ValueError("Unexpected federation direction")
             if not isinstance(claims.get("nonce"), str):
                 raise TypeError("Missing nonce")
             nonce = str(UUID(claims["nonce"]))
@@ -127,16 +130,16 @@ async def authorize_federation(
             raise federation_error(
                 403, "invalid_federation_claims", "authorize", "Invalid federation authorization claims"
             ) from exc
+        auditmeta = {
+            "iss": claims["iss"],
+            "sub": claims["sub"],
+            "action": operation,
+            "remote_base": peer.remote_base,
+        }
+        if direction is not None:
+            auditmeta["direction"] = direction
         try:
-            await SeenToken.use_token(
-                nonce,
-                {
-                    "iss": claims["iss"],
-                    "sub": claims["sub"],
-                    "action": claims["federation_action"],
-                    "remote_base": peer.remote_base,
-                },
-            )
+            await SeenToken.use_token(nonce, auditmeta)
         except TokenReuse as exc:
             raise federation_error(
                 403, "federation_token_reused", "authorize", "Federation nonce has already been used"
