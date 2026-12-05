@@ -15,8 +15,8 @@ from starlette.responses import Response
 from rasenmaeher_api.mtlsinit import get_session_winit
 from rasenmaeher_api.rmsettings import RMSettings
 
-from ..middleware.federation import audit_federation, authorize_federation, federation_error
-from .schema import FederationOutgoingResponse, FederationRequest, FederationTrustResponse
+from ..middleware.federation import audit_federation, authorize_federation, authorize_trust, federation_error
+from .schema import FederationOutgoingResponse, FederationRequest, FederationTrustRequest, FederationTrustResponse
 
 
 class FederationRoute(APIRoute):
@@ -74,7 +74,10 @@ async def dispatch[Response: (FederationTrustResponse, FederationOutgoingRespons
             async with await get_session_winit() as client:
                 sent = True
                 async with client.post(
-                    url, json=peer.model_dump(), timeout=aiohttp.ClientTimeout(total=30), allow_redirects=False
+                    url,
+                    json=peer.model_dump(exclude_unset=True),
+                    timeout=aiohttp.ClientTimeout(total=30),
+                    allow_redirects=False,
                 ) as response:
                     if response.status != 200:
                         # Only validated diagnostics may cross this boundary; messages are local constants.
@@ -122,6 +125,11 @@ async def dispatch[Response: (FederationTrustResponse, FederationOutgoingRespons
                         raise ValueError("Wrong response peer")
                     if isinstance(result, FederationOutgoingResponse) and result.address != f"tak.{peer.hostname}":
                         raise ValueError("Wrong outgoing destination")
+                    if isinstance(peer, FederationTrustRequest) and isinstance(result, FederationTrustResponse):
+                        expected = ["INBOUND", "OUTBOUND"] if peer.direction == "BOTH" else [peer.direction]
+                        result.directions.sort()
+                        if result.directions != expected:
+                            raise ValueError("Wrong trust directions")
                     return result
     except TimeoutError as exc:
         raise federation_error(
@@ -155,9 +163,7 @@ async def handle[Response: (FederationTrustResponse, FederationOutgoingResponse)
 
 
 @router.post("/tak/trust")
-async def trust(
-    peer: FederationRequest, request: Request, claims: dict[str, Any] = Depends(authorize_federation)
-) -> FederationTrustResponse:
+async def trust(request: Request, peer: FederationTrustRequest = Depends(authorize_trust)) -> FederationTrustResponse:
     """Trust the peer CA locally; the caller must also prepare the other server."""
     return await handle(peer, request, "trust", FederationTrustResponse)
 

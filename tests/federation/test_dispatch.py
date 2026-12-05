@@ -91,6 +91,79 @@ def test_fixed_dispatch(public: TestClient, product: MagicMock, issuer_cl: Issue
     product.post.assert_called_once()
 
 
+@pytest.mark.parametrize(
+    "direction,directions",
+    [("INBOUND", ["INBOUND"]), ("OUTBOUND", ["OUTBOUND"]), ("BOTH", ["INBOUND", "OUTBOUND"])],
+)
+def test_authorized_direction(
+    public: TestClient, product: MagicMock, issuer_cl: Issuer, direction: str, directions: list[str]
+) -> None:
+    product.response.json.return_value["directions"] = directions[::-1]
+    token = sign(issuer_cl, claims(federation_direction=direction))
+    response = post(
+        public, issuer_cl, token=token, body={"remote_base": f"{REMOTE.upper()}:443", "direction": direction}
+    )
+    assert response.status_code == 200
+    assert response.json()["directions"] == directions
+    assert product.post.call_args.kwargs["json"] == {"remote_base": REMOTE, "direction": direction}
+
+
+@pytest.mark.parametrize("direction", ["", "outbound", "OTHER", None, True, 1, ["INBOUND"], {}])
+def test_invalid_direction(
+    public: TestClient, product: MagicMock, consume: AsyncMock, issuer_cl: Issuer, direction: Any
+) -> None:
+    response = post(public, issuer_cl, body={"remote_base": REMOTE, "direction": direction})
+    assert response.status_code == 422
+    consume.assert_not_awaited()
+    product.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "body,token_claims",
+    [
+        ({"direction": "INBOUND"}, {}),
+        ({"direction": "INBOUND"}, {"federation_direction": "OUTBOUND"}),
+        ({"direction": "OUTBOUND"}, {"federation_direction": "BOTH"}),
+        ({}, {"federation_direction": "INBOUND"}),
+        *[({}, {"federation_direction": value}) for value in (None, True, 1, "", "both", ["BOTH"], {})],
+    ],
+)
+def test_direction_claim_required_to_match(
+    public: TestClient,
+    product: MagicMock,
+    consume: AsyncMock,
+    issuer_cl: Issuer,
+    body: dict[str, str],
+    token_claims: dict[str, Any],
+) -> None:
+    token = sign(issuer_cl, claims(**token_claims))
+    response = post(public, issuer_cl, token=token, body={"remote_base": REMOTE, **body})
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "invalid_federation_claims"
+    consume.assert_not_awaited()
+    product.post.assert_not_called()
+
+
+def test_outgoing_rejects_direction(
+    public: TestClient, product: MagicMock, consume: AsyncMock, issuer_cl: Issuer
+) -> None:
+    response = post(public, issuer_cl, "outgoing", body={"remote_base": REMOTE, "direction": "BOTH"})
+    assert response.status_code == 422
+    consume.assert_not_awaited()
+    product.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "directions", [[], ["OUTBOUND"], ["INBOUND", "OUTBOUND"], ["INBOUND", "INBOUND"], ["BOTH"], "INBOUND", None]
+)
+def test_invalid_direction_readback(public: TestClient, product: MagicMock, issuer_cl: Issuer, directions: Any) -> None:
+    product.response.json.return_value["directions"] = directions
+    token = sign(issuer_cl, claims(federation_direction="INBOUND"))
+    response = post(public, issuer_cl, token=token, body={"remote_base": REMOTE, "direction": "INBOUND"})
+    assert response.status_code == 502
+    assert response.json()["detail"]["stage"] == "verify"
+
+
 @pytest.mark.parametrize("status", [409, 422, 502, 503, 504])
 def test_product_error(public: TestClient, product: MagicMock, issuer_cl: Issuer, status: int) -> None:
     product.response.status = status

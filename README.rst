@@ -341,17 +341,26 @@ A service whose JWT signing public key RMAPI trusts can call:
 * ``POST /api/v1/federation/tak/trust``
 * ``POST /api/v1/federation/tak/outgoing``
 
-Both require ``Authorization: Bearer <JWT>`` and accept exactly
-``{"remote_base": "fast-flounder.solution.dev.pvarki.fi"}``. The peer is a full
-DNS hostname with an optional HTTPS port (``:4439`` for development). Schemes,
+Both require ``Authorization: Bearer <JWT>`` and a ``remote_base`` containing the
+peer's full DNS hostname with an optional HTTPS port (``:4439`` for development).
+Trust also accepts ``direction`` with the exact values ``INBOUND``, ``OUTBOUND``,
+and ``BOTH`` (the default). Outgoing accepts only ``remote_base``. Schemes,
 paths, credentials, IP literals, ``tak.`` prefixes, unknown fields and
 self-federation are rejected. Hostnames are lowercased and port 443 is omitted.
 The first label must fit TAK's 30-character display-name limit. Cross-domain
 peers are allowed.
 
-The caller runs trust on both servers, waits for both successful responses,
-and calls outgoing on **exactly one**. The caller owns this coordination;
-RMAPI does not elect a server or initiate a reverse connection.
+Both deployments must trust the other's CA. Direction describes traffic for the
+local TAK ``default`` group:
+
+* For data from A to B, call trust on A with B as ``remote_base`` and
+  ``direction: OUTBOUND``. Call trust on B with A as ``remote_base`` and
+  ``direction: INBOUND``.
+* For data in both directions, call trust on both deployments with the other as
+  ``remote_base`` and ``direction: BOTH``.
+
+Wait for both trust calls to succeed before calling outgoing on **exactly one**
+deployment. Either deployment may dial.
 
 Use multikeyjwt 1.8 or later to issue a fresh token for each request::
 
@@ -365,6 +374,7 @@ Use multikeyjwt 1.8 or later to issue a fresh token for each request::
             "aud": "rasenmaeher:tak-federation:localmaeher.dev.pvarki.fi",
             "nonce": str(uuid4()),
             "federation_action": "trust",
+            "federation_direction": "OUTBOUND",
             "remote_base": "fast-flounder.solution.dev.pvarki.fi",
         },
         lifetime=60,
@@ -383,8 +393,11 @@ The audience must be one exact string for the target deployment's manifest
 required, with ``iat <= nbf < exp`` and at most 300 seconds from issue to expiry.
 Clocks must be synchronized; verification uses zero clock leeway. The signed
 action must match the route, and the canonical signed peer must match the body,
-including any nondefault HTTPS port. Browser cookies and ordinary session
-tokens cannot authorize these routes.
+including any nondefault HTTPS port. For trust, the signed
+``federation_direction`` claim must match the effective body direction. Only an
+absent claim defaults to ``BOTH``. The example authorizes a trust body with
+``direction: OUTBOUND``. Browser cookies and ordinary session tokens cannot
+authorize these routes.
 
 Every nonce is a UUID, normalized before consumption in the existing database.
 Replays and concurrent duplicate requests are rejected before dispatch. After
@@ -394,16 +407,17 @@ retry safe.
 
 RMAPI synchronously calls only manifest product ``tak`` using its product mTLS
 identity, a fixed internal federation path, no redirects and a 30-second budget.
-It never forwards the external JWT. The TAK integration must provide both
-internal federation endpoints; deploy that implementation before using these
-public routes. Local development HTTPS uses port 4439 and the development CA;
-use a verified CA bundle when calling it.
+It never forwards the external JWT. Deploy takrmapi with direction support
+before upgrading RMAPI. For legacy trust bodies that omit direction, RMAPI sends
+the original body to the product. Local development HTTPS uses port 4439 and the
+development CA. Use a verified CA bundle when calling it.
 
 HTTP 200 confirms a validated configuration readback, including no-ops;
 ``changed`` distinguishes changes from existing configuration. Trust returns the
-CA fingerprint and both default group directions. Outgoing returns the observed
-connection status (possibly null); success does not prove traffic delivery or
-persistence across restart.
+CA fingerprint and the verified default group directions in ``INBOUND``,
+``OUTBOUND`` order, including only the requested directions. Outgoing returns
+the observed connection status (possibly null). Confirm delivery and persistence
+across restart with live checks.
 
 Failures use ``detail`` with ``code``, ``stage``, ``message`` and
 ``may_have_changed``. Statuses are 403 for JWT/replay rejection, 422 for input,
