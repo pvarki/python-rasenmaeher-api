@@ -125,9 +125,9 @@ async def dispatch[Response: (FederationTrustResponse, FederationOutgoingRespons
                         raise ValueError("Wrong response peer")
                     if isinstance(result, FederationOutgoingResponse) and result.address != f"tak.{peer.hostname}":
                         raise ValueError("Wrong outgoing destination")
-                    if isinstance(peer, FederationTrustRequest) and isinstance(result, FederationTrustResponse):
-                        expected = ["INBOUND", "OUTBOUND"] if peer.direction == "BOTH" else [peer.direction]
-                        result.directions.sort()
+                    if isinstance(result, FederationTrustResponse):
+                        direction = peer.direction if isinstance(peer, FederationTrustRequest) else "BOTH"
+                        expected = ["INBOUND", "OUTBOUND"] if direction == "BOTH" else [direction]
                         if result.directions != expected:
                             raise ValueError("Wrong trust directions")
                     return result
