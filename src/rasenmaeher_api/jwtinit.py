@@ -175,7 +175,7 @@ async def jwt_init() -> None:
         if keypass := os.environ.get("JWT_PRIVKEY_PASS"):
             LOGGER.info("Private key password defined in ENV, going to use it")
         genprivpath, genpubpath = await asyncio.get_running_loop().run_in_executor(
-            None, generate_keypair, keypath, keypass
+            None, generate_keypair, keypath, keypass, "RSA"
         )
     except filelock.Timeout:
         LOGGER.warning(f"Someone has already locked {lockpath}")
