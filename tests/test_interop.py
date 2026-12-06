@@ -23,6 +23,7 @@ async def test_valid_products(dbinit_func, unauth_client: TestClient) -> None:
     payload = req.dict()
     resp = await client.post("/api/v1/product/interop/fake", json=payload)
     assert resp.status_code == 200
+    assert resp.json()["success"] is True
 
 
 @pytest.mark.asyncio

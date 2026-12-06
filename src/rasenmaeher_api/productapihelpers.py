@@ -122,7 +122,7 @@ async def _method_to_product(
     session = await get_session_winit()
     async with session as client:
         try:
-            url = f"{productconf['api']}{url_suffix}"
+            url = f"{productconf['api'].rstrip('/')}/{url_suffix.lstrip('/')}"
             LOGGER.debug(f"calling {methodname}({url})")
             if data is None:
                 resp = await getattr(client, methodname)(url, timeout=rmconf.integration_api_timeout)
