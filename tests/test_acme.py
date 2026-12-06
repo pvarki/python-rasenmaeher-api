@@ -105,6 +105,17 @@ class ACMEClient:
         return response
 
 
+async def drain_background_tasks(timeout: float = 15) -> None:
+    """Wait until TaskMaster has no background tasks left.
+
+    TaskMaster.wait_all() loops on gather() without yielding when a task has finished but its done callback has not
+    run yet. On Python 3.12 that spins forever and starves the event loop, so yield between rounds instead.
+    """
+    async with asyncio.timeout(timeout):
+        while await TaskMaster.singleton().wait_current():
+            await asyncio.sleep(0)
+
+
 def csr(callsign: str, key: ec.EllipticCurvePrivateKey, san: x509.GeneralName | None = None) -> dict[str, str]:
     """Build the profile's device CSR with an optional alternate name."""
     builder = (
@@ -281,7 +292,7 @@ async def test_acme_issues_without_required_attestation(
         assert (await apple.send(finalize, device_csr)).json()["status"] == "valid"
         assert "attested_key" not in acme.order_data(await Enrollment.by_callsign(callsign))
         # Do not let background provisioning run into the next test's patched backends.
-        await TaskMaster.singleton().wait_all(timeout=15)
+        await drain_background_tasks()
 
     actions = [
         vars(entry).get("event.action")
@@ -522,7 +533,7 @@ async def test_apple_acme_issuance(
         status = await client.get(f"/api/v1/enrollment/status?callsign={callsign}", headers=auth)
         assert status.json()["status"] == EnrollmentState.APPROVED
 
-        await TaskMaster.singleton().wait_all(timeout=15)
+        await drain_background_tasks()
         assert keycloak_calls == 1
         assert attempts == []
         assert (await client.post(retry_url)).status_code == 403
