@@ -246,7 +246,7 @@ async def test_acme_issues_without_required_attestation(
     admin = tilauspalvelu_jwt_admin_client
     invite = await admin.post("/api/v1/enrollment/invitecode/create")
     invite.raise_for_status()
-    callsign = f"acme{secrets.token_hex(4)}"
+    callsign = f"PhoneAcme{secrets.token_hex(4)}"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_instance), base_url=ORIGIN) as client:
         enrollment = await client.post(
             "/api/v1/enrollment/invitecode/enroll",
@@ -322,7 +322,7 @@ async def test_apple_acme_issuance(
     invite = await admin.post("/api/v1/enrollment/invitecode/create")
     invite.raise_for_status()
     invite_code = invite.json()["invite_code"]
-    callsign = f"acme{secrets.token_hex(4)}"
+    callsign = f"PHONEACME{secrets.token_hex(4).upper()}"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_instance), base_url=ORIGIN) as client:
         directory_response = await client.get("/api/v1/acme/directory", headers={"Host": "other.example.test"})
         directory_response.raise_for_status()

@@ -15,6 +15,7 @@ from async_asgi_testclient import TestClient  # type: ignore[import-untyped]
 from cryptography import x509
 from libpvarki.mtlshelp.csr import async_create_client_csr, async_create_keypair
 from multikeyjwt import Issuer
+from pydantic import BaseModel, ValidationError
 
 from rasenmaeher_api.db import (
     EngineWrapper,
@@ -26,9 +27,19 @@ from rasenmaeher_api.db import (
 )
 from rasenmaeher_api.db.enrollments import ACME_AUTHORIZATION_LIFETIME
 from rasenmaeher_api.rmsettings import RMSettings
+from rasenmaeher_api.web.api.enrollment.schema import EnrollmentInitIn, EnrollmentInviteCodeEnrollIn
+from rasenmaeher_api.web.api.firstuser.schema import FirstuserAddAdminIn
 from tests.cert.helpers import CsrFactory, invalidate_signature
 
 LOGGER = logging.getLogger(__name__)
+
+CALLSIGN_STYLES = ["PhoneAcme", "PHONEACME", "phoneacme", "pHONE9aCME", "Phone_ACME", "phone-ACME"]
+
+
+def unique_callsign(style: str) -> str:
+    """Add a random suffix that keeps an all-uppercase style all uppercase."""
+    suffix = secrets.token_hex(4)
+    return style + (suffix.upper() if style.isupper() else suffix)
 
 
 def assert_enrollment_audits(
@@ -733,13 +744,16 @@ async def test_acme_invite_enrollment(
     admin = tilauspalvelu_jwt_admin_client
     invite = await admin.post("/api/v1/enrollment/invitecode/create")
     invite.raise_for_status()
-    callsign = f"acme{secrets.token_hex(4)}"
+    callsign = unique_callsign("PHONEACME")
     enroll_url = "/api/v1/enrollment/invitecode/enroll"
     profile_url = "/api/v1/enrollment/acme-profile"
     enrollment_request = {"invite_code": invite.json()["invite_code"], "callsign": callsign, "acme": True}
 
     assert (await unauth_client.get(profile_url)).status_code == 403
     assert (await unauth_client.post(enroll_url, json={**enrollment_request, "csr": "device-csr"})).status_code == 422
+    assert (
+        await unauth_client.post(enroll_url, json={**enrollment_request, "callsign": "Phone.Acme"})
+    ).status_code == 422
     enrollment = await unauth_client.post(enroll_url, json=enrollment_request)
     enrollment.raise_for_status()
     assert (await unauth_client.post(enroll_url, json=enrollment_request)).status_code == 400
@@ -849,7 +863,7 @@ async def test_enroll_with_csr(
     assert resp.status_code == 200
     assert inv_code != ""
 
-    callsign = f"csr_roller_{secrets.token_hex(4)}"
+    callsign = f"Csr_Roller_{secrets.token_hex(4)}"
     privkeyfile = Path(tempdir) / "user.key"
     pubkeyfile = Path(tempdir) / "user.pub"
     csrfile = Path(tempdir) / "user.csr"
@@ -937,3 +951,77 @@ async def test_enrollmentpools_revoked_creator(dbinit_func, tilauspalvelu_jwt_ad
             found = True
             break
     assert found
+
+
+@pytest.mark.parametrize("model", [EnrollmentInitIn, EnrollmentInviteCodeEnrollIn, FirstuserAddAdminIn])
+@pytest.mark.parametrize(
+    ("callsign", "valid"),
+    [(style, True) for style in [*CALLSIGN_STYLES, "a1B", "A" * 30, "a_b", "a-b", "a-_9", "007", "9Lives"]]
+    + [
+        (invalid, False)
+        for invalid in [
+            "",
+            "aB",
+            "A" * 31,
+            "_abc",
+            "-abc",
+            "abc_",
+            "abc-",
+            "Phone.Acme",
+            "Phone Acme",
+            "Ääkkönen",
+            "PhoneAcme\n",
+        ]
+    ],
+)
+def test_callsign_rule_is_shared(model: type[BaseModel], callsign: str, valid: bool) -> None:
+    """Every enrollment request accepts the same callsigns, in any letter case"""
+    data = {"callsign": callsign} | ({"invite_code": "unused"} if "invite_code" in model.model_fields else {})
+    if valid:
+        assert model.model_validate(data).model_dump()["callsign"] == callsign
+        return
+    with pytest.raises(ValidationError) as excinfo:
+        model.model_validate(data)
+    assert [error["loc"] for error in excinfo.value.errors()] == [("callsign",)]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("style", CALLSIGN_STYLES)
+@pytest.mark.parametrize(
+    "path", ["init", "init_csr", "invite", "invite_csr", "invite_acme", "firstuser", "firstuser_csr"]
+)
+async def test_enrollment_keeps_callsign_case(
+    tilauspalvelu_jwt_admin_client: TestClient,
+    tilauspalvelu_jwt_client: TestClient,
+    unauth_client: TestClient,
+    mint_csr: CsrFactory,
+    path: str,
+    style: str,
+) -> None:
+    """Every enrollment path accepts any letter case, keeps it and treats case variants as one callsign"""
+    callsign = unique_callsign(style)
+    body: dict[str, Any] = {"callsign": callsign}
+    if path.startswith("init"):
+        client, url = tilauspalvelu_jwt_admin_client, "/api/v1/enrollment/init"
+    elif path.startswith("firstuser"):
+        client, url = tilauspalvelu_jwt_client, "/api/v1/firstuser/add-admin"
+    else:
+        client, url = unauth_client, "/api/v1/enrollment/invitecode/enroll"
+        invite = await tilauspalvelu_jwt_admin_client.post("/api/v1/enrollment/invitecode/create")
+        body |= {"invite_code": invite.json()["invite_code"], "acme": path == "invite_acme"}
+    csr = {"csr": mint_csr(callsign)} if path.endswith("_csr") else {}
+
+    resp = await client.post(url, json=body | csr)
+    assert resp.status_code == 200, resp.text
+    assert (await Enrollment.by_callsign(callsign)).callsign == callsign
+    if path.startswith("firstuser"):
+        assert (await Person.by_callsign(callsign)).callsign == callsign
+
+    resp = await client.post(url, json=body | {"callsign": callsign.swapcase()})
+    assert resp.status_code in (400, 403), resp.text
+    assert (await Enrollment.by_callsign(callsign.swapcase())).callsign == callsign
+
+    # An invalid format has its own error, apart from the one for a callsign that is taken.
+    resp = await client.post(url, json=body | {"callsign": f"-{callsign}"})
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"][0]["msg"].endswith("start and end with a letter or digit")
