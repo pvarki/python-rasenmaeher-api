@@ -2,9 +2,21 @@
 
 import datetime
 import re
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+
+def validate_callsign(callsign: str) -> str:
+    """Accept the same callsigns however the certificate gets requested."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{1,28}[A-Za-z0-9]", callsign):
+        raise ValueError(
+            "Callsign must be 3–30 letters, digits, underscores or dashes, and start and end with a letter or digit"
+        )
+    return callsign
+
+
+Callsign = Annotated[str, AfterValidator(validate_callsign)]
 
 
 class EnrollmentGenVerifiOut(BaseModel):
@@ -118,7 +130,7 @@ class EnrollmentInitIn(BaseModel):
         },
     )
 
-    callsign: str = Field(description="Callsign to create enrollment for")
+    callsign: Callsign = Field(description="Callsign to create enrollment for")
     csr: str | None = Field(description="CSR for mTLS key in PEM format", default=None)
 
 
@@ -419,15 +431,15 @@ class EnrollmentInviteCodeEnrollIn(BaseModel):
     )
 
     invite_code: str
-    callsign: str
+    callsign: Callsign
     csr: str | None = Field(description="CSR for mTLS key in PEM format", default=None)
     acme: bool = Field(description="Use an Apple ACME profile to request the certificate after approval", default=False)
 
     @model_validator(mode="after")
     def validate_acme(self) -> Self:
-        """Apple ACME enrollment starts with an OpenDefence callsign and no CSR."""
-        if self.acme and (self.csr is not None or not re.fullmatch(r"[a-z0-9]{3,30}", self.callsign)):
-            raise ValueError("ACME enrollment requires a lowercase alphanumeric callsign of 3–30 characters and no CSR")
+        """Apple ACME enrollment receives its CSR from the device."""
+        if self.acme and self.csr is not None:
+            raise ValueError("ACME enrollment requires a request without a CSR")
         return self
 
 

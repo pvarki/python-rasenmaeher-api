@@ -2,6 +2,8 @@
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..enrollment.schema import Callsign
+
 
 class FirstuserCheckCodeIn(BaseModel):
     """Enrollment init in response schema"""
@@ -70,7 +72,7 @@ class FirstuserAddAdminIn(BaseModel):
     )
 
     # temp_admin_code: str
-    callsign: str
+    callsign: Callsign
     csr: str | None = Field(default=None, description="CSR for mTLS key in PEM format")
 
 
