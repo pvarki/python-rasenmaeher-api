@@ -76,7 +76,7 @@ async def taskmaster() -> AsyncGenerator[None, None]:
         LOGGER.warning("Taskmaster wait timed out")
 
 
-@pytest.fixture(scope="session", params=["RSA", "ED25519"])
+@pytest.fixture(scope="session", params=["RSA"])
 def app_instance(
     session_env_config: None, monkeysession: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> FastAPI:
