@@ -36,7 +36,7 @@ def _challenge(enrollment: Enrollment) -> dict[str, Any]:
         "url": acme_url(f"challenge/{enrollment.pk}"),
         "token": data["token"],
     }
-    if "validated" in data:
+    if acme.challenge_valid(enrollment):
         result.update(status="valid", validated=data["validated"])
     return result
 
@@ -44,7 +44,7 @@ def _challenge(enrollment: Enrollment) -> dict[str, Any]:
 def _order_response(enrollment: Enrollment, status: int = 200) -> JSONResponse:
     order_id = enrollment.pk
     result: dict[str, Any] = {
-        "status": "ready" if "validated" in acme.order_data(enrollment) else "pending",
+        "status": "ready" if acme.challenge_valid(enrollment) else "pending",
         "identifiers": [_identifier(enrollment)],
         "authorizations": [acme_url(f"authorization/{order_id}")],
         "finalize": acme_url(f"order/{order_id}/finalize"),
@@ -135,10 +135,10 @@ async def authorization(order_id: uuid.UUID, message: Authenticated) -> dict[str
 
 @router.post("/challenge/{order_id}")
 async def challenge(order_id: uuid.UUID, message: Authenticated) -> dict[str, Any]:
-    """Acknowledge device-attest-01 using this pilot's one-time enrollment authorization."""
+    """Accept the device challenge under the order's attestation policy."""
     if not message.payload:
         return _challenge(acme.get_order(order_id, message.account))
-    return _challenge(acme.accept_challenge(order_id, message.account))
+    return _challenge(acme.accept_challenge(order_id, message.account, message.json()))
 
 
 @router.post("/order/{order_id}/finalize")

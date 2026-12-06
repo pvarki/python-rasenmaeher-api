@@ -106,13 +106,16 @@ with the same callsign and its current ``approvecode`` to start another hour.
 The profile and callsign stay the same. If the device already opened an order,
 retry with the same ACME account and, if already submitted, the same CSR.
 
-The directory supports the Apple enrollment flow with ``device-attest-01``.
-This pilot authorizes the order using the single-use enrollment identifier and
-the ACME account key. The profile requests a hardware-bound key with Apple
-attestation disabled. A signed challenge acknowledgment can include an
-attestation payload, which RMAPI ignores in the pilot. RMAPI validates the
-device CSR, signs it with the configured client CA, and returns the certificate
-and chain. Revocation uses the existing RMAPI user revocation flow.
+Apple Managed Device Attestation is optional. The default profile requests a
+hardware-bound P-256 key and allows iOS devices that support ACME to enroll
+without attestation. Keep the profile private. Anyone who obtains an unclaimed
+profile during the approval window can claim the callsign and submit their own key.
+
+Set ``RM_ACME_REQUIRE_APPLE_ATTESTATION=true`` to require attestation for new
+orders. RMAPI then verifies the Apple Enterprise Attestation certificate chain,
+the challenge freshness code, and that the CSR uses the attested key. Each
+order keeps its policy through retries and re-approval. In both modes, RMAPI
+checks the CSR before signing and uses the existing user revocation flow.
 
 If issuance rolls back after the signer returns a certificate, RMAPI attempts to
 revoke it once the database confirms it was never saved. If the commit outcome

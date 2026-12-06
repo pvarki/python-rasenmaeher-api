@@ -19,8 +19,10 @@ from sqlmodel import Session, col, delete, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 
 from ..cert.acme import ACMEError, b64url, validate_device_csr
+from ..cert.attestation import verify_attestation
 from ..kchelpers import KCClient, KCUserData
 from ..productapihelpers import post_to_all_products
+from ..rmsettings import RMSettings
 from .engine import EngineWrapper
 from .enrollments import (
     ACME_CLIENT_IDENTIFIER_KEY,
@@ -110,6 +112,25 @@ def order_data(enrollment: Enrollment) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def requires_attestation(enrollment: Enrollment) -> bool:
+    """Use the order's policy, treating orders created before the flag as strict."""
+    data = order_data(enrollment)
+    if data:
+        return data.get("require_attestation") is not False
+    return RMSettings.singleton().acme_require_apple_attestation
+
+
+def challenge_valid(enrollment: Enrollment) -> bool:
+    """Check that the challenge met the order's attestation policy."""
+    data = order_data(enrollment)
+    if not data.get("validated"):
+        return False
+    if not requires_attestation(enrollment):
+        return True
+    fingerprint = data.get("attested_key")
+    return isinstance(fingerprint, str) and bool(fingerprint)
+
+
 def _locked(session: Session, query: SelectOfScalar[Enrollment]) -> Enrollment | None:
     # A concurrent finalization can hold the row while awaiting the signer.
     # NOWAIT keeps a synchronous database call from blocking the event loop.
@@ -158,7 +179,11 @@ def new_order(identifier: str, account: str) -> Enrollment:
             raise ACMEError("accountDoesNotExist", "Unknown ACME account")
         enrollment.extra = {
             **enrollment.extra,
-            ACME_ORDER_KEY: {"account": account, "token": secrets.token_urlsafe(32)},
+            ACME_ORDER_KEY: {
+                "account": account,
+                "token": secrets.token_urlsafe(32),
+                "require_attestation": requires_attestation(enrollment),
+            },
         }
         session.add(enrollment)
         session.commit()
@@ -182,12 +207,20 @@ def get_order(order_id: uuid.UUID, account: str) -> Enrollment:
         return _check_order(session.get(Enrollment, order_id), account)
 
 
-def accept_challenge(order_id: uuid.UUID, account: str) -> Enrollment:
-    """Record the bound account's acknowledgment in the enrollment-token pilot."""
+def accept_challenge(order_id: uuid.UUID, account: str, payload: dict[str, Any]) -> Enrollment:
+    """Acknowledge this challenge and verify Apple attestation when required."""
     with EngineWrapper.get_session() as session:
         enrollment = _check_order(_locked(session, select(Enrollment).where(Enrollment.pk == order_id)), account)
         data = order_data(enrollment)
-        if "validated" not in data:
+        if requires_attestation(enrollment):
+            evidence = payload.get("attObj")
+            if not isinstance(evidence, str) or not evidence:
+                raise ACMEError("badAttestationStatement", "Apple device attestation is required")
+            fingerprint = verify_attestation(evidence, data["token"])
+            if fingerprint != data.get("attested_key", fingerprint):
+                raise ACMEError("badAttestationStatement", "Order already bound to another device key")
+            data = {**data, "attested_key": fingerprint}
+        if not challenge_valid(enrollment):
             data = {**data, "validated": datetime.datetime.now(datetime.UTC).isoformat()}
             enrollment.extra = {**enrollment.extra, ACME_ORDER_KEY: data}
             session.add(enrollment)
@@ -203,13 +236,15 @@ async def finalize_order(order_id: uuid.UUID, account: str, csr_der: bytes) -> E
     with EngineWrapper.get_session() as session:
         enrollment = _check_order(_locked(session, query), account)
         data = order_data(enrollment)
-        if "validated" not in data:
+        if not challenge_valid(enrollment):
             raise ACMEError("orderNotReady", "Complete the challenge before finalizing", 403)
         if data.get("csr_digest", digest) != digest:
             raise ACMEError("badCSR", "A different CSR was already submitted to this order")
         if enrollment.person is not None:
             return enrollment
-        csr_pem = validate_device_csr(csr_der, enrollment.callsign, enrollment.acme_client_identifier or "")
+        csr_pem = validate_device_csr(
+            csr_der, enrollment.callsign, enrollment.acme_client_identifier or "", data.get("attested_key")
+        )
         if "csr_digest" not in data:
             enrollment.extra = {**enrollment.extra, ACME_ORDER_KEY: {**data, "csr_digest": digest}}
             session.add(enrollment)
