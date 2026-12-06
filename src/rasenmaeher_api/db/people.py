@@ -33,6 +33,7 @@ from ..web.api.utils.csr_utils import verify_csr
 from .base import ORMBaseModel, utcnow
 from .engine import EngineWrapper
 from .errors import BackendError, CallsignReserved, Deleted, NotFound
+from .issuedcerts import log_p256_certificate
 
 LOGGER = logging.getLogger(__name__)
 
@@ -140,6 +141,7 @@ class Person(ORMBaseModel, table=True):
             certpem = (await sign_csr(csrpem)).replace("\\n", "\n")
             leaf = cryptography.x509.load_pem_x509_certificate(certpem.encode())
             certserial = str(leaf.serial_number)
+            log_p256_certificate(leaf, callsign)
             newperson.certfile.write_text(certpem)
             newperson.cert_serial = certserial
             yield newperson

@@ -26,7 +26,7 @@ from sqlmodel import select
 
 from rasenmaeher_api import productapihelpers
 from rasenmaeher_api.cert import attestation
-from rasenmaeher_api.cert.acme import ACMEError, b64url, decode_b64url
+from rasenmaeher_api.cert.acme import ACMEError, acme_account_actor, b64url, decode_b64url
 from rasenmaeher_api.cert.backend import sign_csr
 from rasenmaeher_api.cert.errors import CertError
 from rasenmaeher_api.db import EngineWrapper, Enrollment, EnrollmentState, Person, acme
@@ -301,7 +301,7 @@ async def test_apple_acme_issuance(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Issue once for an approved profile and recover from signer and provisioning failures."""
-    caplog.set_level("AUDIT")
+    caplog.set_level("WARNING")
     settings = RMSettings.singleton()
     monkeypatch.setattr(settings, "acme_require_apple_attestation", True)
     admin = tilauspalvelu_jwt_admin_client
@@ -322,6 +322,17 @@ async def test_apple_acme_issuance(
         registered = await apple.register()
         assert registered.status_code == 201
         assert apple.account is not None
+        account = apple.account.rsplit("/", 1)[-1]
+        assert (await apple.send(directory["newAccount"], {"onlyReturnExisting": True})).status_code == 200
+        assert (await apple.register()).status_code == 200
+        registration_logs = [
+            vars(entry) for entry in caplog.records if vars(entry).get("event.action") == "p256_acme_account_registered"
+        ]
+        assert sorted(event["levelname"] for event in registration_logs) == ["AUDIT", "WARNING"]
+        for event in registration_logs:
+            assert event["key_curve"] == "secp256r1"
+            assert event["user.name"] == acme_account_actor(account)
+        assert account not in repr(registration_logs)
         assert (await apple.send(apple.account)).json() == registered.json()
         invalid_path = await apple.send(f"{ORIGIN}/api/v1/acme/order/invalid-id")
         assert invalid_path.status_code == 400
@@ -477,6 +488,23 @@ async def test_apple_acme_issuance(
         assert leaf.public_key() == device_key.public_key()
         person = await Person.by_callsign(callsign)
         assert person.cert_serial == str(leaf.serial_number)
+        issuance_logs = [
+            vars(entry)
+            for entry in caplog.records
+            if vars(entry).get("event.action") == "p256_certificate_issued"
+            and vars(entry).get("destination.user.name") == callsign
+        ]
+        assert sorted(event["levelname"] for event in issuance_logs) == ["AUDIT", "WARNING"]
+        for event in issuance_logs:
+            assert event["key_curve"] == "secp256r1"
+            assert event["certificate_serial"] == str(leaf.serial_number)
+        compressed_key = b64url(
+            device_key.public_key().public_bytes(
+                serialization.Encoding.X962, serialization.PublicFormat.CompressedPoint
+            )
+        )
+        assert "-----BEGIN" not in repr(issuance_logs)
+        assert compressed_key not in repr(issuance_logs)
         assert not person.privkeyfile.exists()
         assert (await other.send(finalized.json()["certificate"])).status_code == 403
         status = await client.get(f"/api/v1/enrollment/status?callsign={callsign}", headers=auth)

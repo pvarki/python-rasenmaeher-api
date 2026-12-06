@@ -14,7 +14,7 @@ import cryptography.x509
 import pytest
 import pytest_asyncio
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from flaky import flaky  # type: ignore[import-untyped]
 from libadvian.binpackers import uuid_to_b64
 from multikeyjwt import Verifier
@@ -561,9 +561,10 @@ async def test_servicecn_forbid(dbinit_func, callsign: str) -> None:
         await Enrollment.create_for_callsign(callsign)
 
 
-def _self_signed_pem(common_name: str) -> str:
+def _self_signed_pem(common_name: str, key: ec.EllipticCurvePrivateKey | rsa.RSAPrivateKey | None = None) -> str:
     """Throwaway self-signed cert, enough for the issued-certs parser"""
-    key = ec.generate_private_key(ec.SECP256R1())
+    if key is None:
+        key = ec.generate_private_key(ec.SECP256R1())
     name = cryptography.x509.Name([cryptography.x509.NameAttribute(cryptography.x509.NameOID.COMMON_NAME, common_name)])
     now = datetime.now(UTC)
     cert = (
@@ -616,18 +617,32 @@ async def test_issued_certificate_cleanup_checks_commit_outcome(outcome: str, mo
 
 
 @pytest.mark.asyncio(loop_scope="session")
-async def test_record_issued_cert(dbinit_func) -> None:
+@pytest.mark.parametrize(
+    "curve", [ec.SECP256R1, ec.SECP384R1, ec.SECP256K1, None], ids=["p256", "p384", "secp256k1", "rsa"]
+)
+async def test_record_issued_cert(
+    dbinit_func: None, caplog: pytest.LogCaptureFixture, curve: type[ec.EllipticCurve] | None
+) -> None:
     """record_issued_cert parses and stores the leaf, is idempotent, never raises"""
     _ = dbinit_func
     common_name = "fake.localmaeher.dev.pvarki.fi"
-    pem = _self_signed_pem(common_name)
+    key = ec.generate_private_key(curve()) if curve else rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = _self_signed_pem(common_name, key)
     serial = cryptography.x509.load_pem_x509_certificate(pem.encode("ascii")).serial_number
+    caplog.set_level("WARNING")
     await record_issued_cert(pem)
     await record_issued_cert(pem)  # duplicate must be swallowed
     row = await IssuedCert.by_serial(str(serial))
     assert row is not None
     assert row.cn == common_name
     await record_issued_cert("not a pem at all")  # must not raise
+    events = [vars(entry) for entry in caplog.records if vars(entry).get("event.action") == "p256_certificate_issued"]
+    assert sorted(event["levelname"] for event in events) == (["AUDIT", "WARNING"] if curve is ec.SECP256R1 else [])
+    for event in events:
+        assert event["destination.user.name"] == common_name
+        assert event["certificate_serial"] == str(serial)
+        assert event["key_curve"] == "secp256r1"
+    assert "-----BEGIN" not in repr(events)
 
 
 def test_callsignreserved_detail_is_explicit() -> None:
