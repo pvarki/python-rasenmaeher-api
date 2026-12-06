@@ -40,6 +40,7 @@ from rasenmaeher_api.db.enrollments import (
 )
 from rasenmaeher_api.db.errors import BackendError, NotFound
 from rasenmaeher_api.db.nonces import SeenToken
+from rasenmaeher_api.kchelpers import KCClient, KCUserData
 from rasenmaeher_api.rmsettings import RMSettings
 from tests.cert.test_attestation import AttestationCA
 
@@ -279,6 +280,8 @@ async def test_acme_issues_without_required_attestation(
         assert (await apple.send(finalize, csr(callsign, device_key, x509.DNSName("other.example")))).status_code == 400
         assert (await apple.send(finalize, device_csr)).json()["status"] == "valid"
         assert "attested_key" not in acme.order_data(await Enrollment.by_callsign(callsign))
+        # Do not let background provisioning run into the next test's patched backends.
+        await TaskMaster.singleton().wait_all(timeout=15)
 
     actions = [
         vars(entry).get("event.action")
@@ -448,20 +451,25 @@ async def test_apple_acme_issuance(
                 return None
             return OperationResultResponse(success=product != "nonexistent")
 
-        async def provision_keycloak(_user: Any, *, resume: bool) -> None:
+        original_create_kc_user = acme.KCClient.create_kc_user
+
+        async def provision_keycloak(kc: KCClient, user: KCUserData, *, resume: bool = False) -> KCUserData | None:
             nonlocal keycloak_calls
+            if user.productdata.callsign != callsign:
+                return await original_create_kc_user(kc, user, resume=resume)
             assert resume
             keycloak_calls += 1
             if keycloak_calls == 1:
                 raise RuntimeError("Keycloak temporarily unavailable")
             if keycloak_calls == 2:
                 first_retry_started.set()
-                await release_first_retry.wait()
+                await asyncio.wait_for(release_first_retry.wait(), timeout=30)
+            return None
 
         retry_url = f"/api/v1/enrollment/{callsign}/retry-provisioning"
         assert (await admin.post(retry_url)).status_code == 404
         monkeypatch.setattr(productapihelpers, "_method_to_product", provision_product)
-        monkeypatch.setattr(acme.KCClient, "create_kc_user", AsyncMock(side_effect=provision_keycloak))
+        monkeypatch.setattr(acme.KCClient, "create_kc_user", provision_keycloak)
         monkeypatch.setattr(people_db, "sign_csr", fail_once)
         assert (await apple.send(finalize, request)).status_code == 503
         with pytest.raises(NotFound):
