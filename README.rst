@@ -93,7 +93,10 @@ Apple ACME enrollment
 The Apple profile uses ``https://<deployment-dns>/api/v1/acme/directory``,
 with the hostname from the existing deployment manifest. Serve the directory
 with a publicly trusted HTTPS certificate. Invite enrollment accepts ``"acme": true``
-with an OpenDefence callsign and no CSR. After operator approval,
+with an OpenDefence callsign and no CSR. Every enrollment request accepts a
+callsign of 3–30 ASCII letters, digits, underscores or dashes in any letter
+case. It must start and end with a letter or digit. The issued
+certificate keeps the letter case of the request. After operator approval,
 ``GET /api/v1/enrollment/status`` reports state ``3`` (awaiting ACME issuance).
 Use the enrollment JWT to download the Apple configuration profile at
 ``GET /api/v1/enrollment/acme-profile``. Approval allows profile downloads
