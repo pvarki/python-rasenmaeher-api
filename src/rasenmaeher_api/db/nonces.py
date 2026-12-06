@@ -3,15 +3,19 @@
 import logging
 from typing import Any
 
+from sqlalchemy import Index, and_, literal, literal_column, or_
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
-from sqlmodel import Field, select
+from sqlmodel import Field, col, select
 
 from .base import ORMBaseModel
 from .engine import EngineWrapper
 from .errors import Deleted, ForbiddenOperation, NotFound, TokenReuse
 
 LOGGER = logging.getLogger(__name__)
+
+NONCE_PREFIX = "acme-nonce:"
+ACCOUNT_PREFIX = "acme-account:"
 
 
 class SeenToken(ORMBaseModel, table=True):
@@ -65,3 +69,14 @@ class SeenToken(ORMBaseModel, table=True):
     async def delete(self) -> bool:
         """Deletion of enrollments is not allowed"""
         raise ForbiddenOperation("Deletion of seen tokens is not allowed")
+
+
+# Render these fixed patterns in SQL so PostgreSQL can match the partial index.
+ACME_NONCE = col(SeenToken.token).like(literal(f"{NONCE_PREFIX}%", literal_execute=True))
+ACME_UNUSED_ACCOUNT = and_(
+    col(SeenToken.token).like(literal(f"{ACCOUNT_PREFIX}%", literal_execute=True)),
+    col(SeenToken.auditmeta)[literal_column("'active'")].as_boolean().is_not(True),
+)
+ACME_EXPIRY_INDEX = Index(
+    "ix_seentokens_acme_created", col(SeenToken.created), postgresql_where=or_(ACME_NONCE, ACME_UNUSED_ACCOUNT)
+)

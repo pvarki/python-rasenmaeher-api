@@ -17,7 +17,7 @@ from .engine import EngineWrapper
 from .enrollments import Enrollment, EnrollmentPool
 from .issuedcerts import IssuedCert
 from .logincodes import LoginCode
-from .nonces import SeenToken
+from .nonces import ACME_EXPIRY_INDEX, SeenToken
 from .people import Person, Role
 
 _ = (Person, Role, EnrollmentPool, Enrollment, SeenToken, LoginCode, IssuedCert)
@@ -43,6 +43,7 @@ async def init_db() -> None:
                 connection.execute(CreateSchema(ORMBaseModel.__table_args__["schema"]))
                 connection.commit()
             SQLModel.metadata.create_all(connection)
+            ACME_EXPIRY_INDEX.create(connection, checkfirst=True)
             connection.commit()
     except filelock.Timeout:
         LOGGER.warning(f"Someone has already locked {lockpath}")
