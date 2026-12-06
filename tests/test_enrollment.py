@@ -18,6 +18,7 @@ from rasenmaeher_api.db import (
     Person,
 )
 from rasenmaeher_api.rmsettings import RMSettings
+from tests.cert.helpers import CsrFactory, invalidate_signature
 
 LOGGER = logging.getLogger(__name__)
 
@@ -713,6 +714,23 @@ async def test_enroll_with_csr(
     LOGGER.debug(f"DN={dn} callsign={callsign}")
     assert f"CN={callsign}" in dn
     # TODO: check extensions
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize("broken", ["invalid-signature", "not-a-csr"])
+async def test_enroll_rejects_invalid_csr(
+    tilauspalvelu_jwt_admin_client: TestClient, unauth_client_session: TestClient, mint_csr: CsrFactory, broken: str
+) -> None:
+    """Malformed or invalidly signed CSRs are client errors"""
+    resp = await tilauspalvelu_jwt_admin_client.post("/api/v1/enrollment/invitecode/create")
+    assert resp.status_code == 200
+    callsign = f"csr_signature_{secrets.token_hex(4)}"
+    csrpem = invalidate_signature(mint_csr(callsign)) if broken == "invalid-signature" else "not a CSR"
+    json_dict = {"invite_code": resp.json()["invite_code"], "callsign": callsign, "csr": csrpem}
+    unauth_client_session.headers.clear()
+    resp = await unauth_client_session.post("/api/v1/enrollment/invitecode/enroll", json=json_dict)
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == "CSR subject or key usages not allowed for callsign"
 
 
 @pytest.mark.asyncio(loop_scope="session")

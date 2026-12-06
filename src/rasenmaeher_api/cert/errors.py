@@ -1,5 +1,10 @@
 """Generic certificate operation errors."""
 
+from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
+
+CSR_PARSE_ERRORS = (ValueError, x509.DuplicateExtension, x509.UnsupportedGeneralNameType, UnsupportedAlgorithm)
+
 
 class CertError(RuntimeError):
     """Base exception for certificate operations."""

@@ -7,10 +7,12 @@ from pathlib import Path
 
 import aiohttp
 import filelock
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
 from libpvarki.mtlshelp.csr import async_create_client_csr, async_create_keypair, resolve_filepaths
 from libpvarki.mtlshelp.session import get_session as libsession
 
-from .cert.errors import CertError
+from .cert.errors import CSR_PARSE_ERRORS, CertError
 from .rmsettings import CertBackend, RMSettings
 
 LOGGER = logging.getLogger(__name__)
@@ -23,6 +25,10 @@ async def _anon_sign_csr(csr: str) -> str:
     productapihelpers -> mtlsinit -> cert.cfssl.anoncsr (at module load)
     productapihelpers -> cert/__init__ -> cfssl/__init__ -> private -> mtls -> mtlsinit.get_session_winit
     """
+    parsed = x509.load_pem_x509_csr(csr.encode("utf-8"))
+    if not parsed.is_signature_valid:
+        raise ValueError("Invalid mTLS client CSR signature")
+    _ = parsed.subject, parsed.extensions
     backend = RMSettings.singleton().cert_backend
     if backend == CertBackend.CERT_MANAGER:
         from .cert.cert_manager.anoncsr import anon_sign_csr
@@ -30,7 +36,7 @@ async def _anon_sign_csr(csr: str) -> str:
         from .cert.cfssl.anoncsr import anon_sign_csr
     else:
         raise ValueError(f"Unknown cert backend: {backend}")
-    return await anon_sign_csr(csr)
+    return await anon_sign_csr(parsed.public_bytes(serialization.Encoding.PEM).decode("ascii"))
 
 
 CERT_NAME_PREFIX = "rm_mtls_client"
@@ -96,10 +102,10 @@ async def mtls_init() -> None:
             LOGGER.debug("Creating mTLS client CSR")
             csrpem = await async_create_client_csr(keypair, csrpath, {"CN": config.mtls_client_cert_cn})
         if not certpath.exists():
-            if not csrpem:
-                LOGGER.debug(f"Loading mTLS client CSR from {csrpath}")
-                csrpem = csrpath.read_text()
             try:
+                if not csrpem:
+                    LOGGER.debug(f"Loading mTLS client CSR from {csrpath}")
+                    csrpem = csrpath.read_text(encoding="utf-8")
                 LOGGER.debug("Getting CSR signed")
                 certpem = (await _anon_sign_csr(csrpem)).replace("\\n", "\n")
                 LOGGER.debug(f"Saving mTLS cert to {certpath}")
@@ -110,6 +116,8 @@ async def mtls_init() -> None:
                 await record_issued_cert(certpem)
             except CertError:
                 LOGGER.exception("Signing failed")
+            except CSR_PARSE_ERRORS:
+                LOGGER.exception("Invalid mTLS client CSR or certificate")
     except filelock.Timeout:
         LOGGER.warning(f"Someone has already locked {lockpath}")
         LOGGER.debug("Sleeping for ~5s and then recursing")
