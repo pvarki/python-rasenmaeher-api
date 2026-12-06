@@ -95,14 +95,25 @@ async def new_nonce(response: Response) -> None:
 
 
 @router.post("/new-account")
-async def new_account(message: Registration) -> JSONResponse:
+async def new_account(message: Registration, request: Request) -> JSONResponse:
     """Register the client's ACME public key or return its existing account."""
     payload = message.json()
     if payload.get("onlyReturnExisting") is True:
         if not acme.account_exists(message.account):
             raise ACMEError("accountDoesNotExist", "Unknown ACME account")
         return _account_response(message.account)
-    return _account_response(message.account, 201 if acme.register_account(message.account) else 200)
+    if not acme.register_account(message.account):
+        return _account_response(message.account)
+
+    # Registration accepts only ES256 with a P-256 public key.
+    actor = acme_account_actor(message.account)
+    extra = build_audit_extra(
+        action="p256_acme_account_registered", outcome="success", actor=actor, request=request, key_curve="secp256r1"
+    )
+    message_format = "Registered ACME account %s using EC P-256 (secp256r1)"
+    LOGGER.warning(message_format, actor, extra=extra)
+    LOGGER.audit(message_format, actor, extra=extra)  # type: ignore[attr-defined]
+    return _account_response(message.account, 201)
 
 
 @router.post("/account/{account}")

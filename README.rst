@@ -117,6 +117,11 @@ the challenge freshness code, and that the CSR uses the attested key. Each
 order keeps its policy through retries and re-approval. In both modes, RMAPI
 checks the CSR before signing and uses the existing user revocation flow.
 
+To find P-256 keys, filter the warning or audit log by ``event.action``.
+``p256_acme_account_registered`` identifies the ACME account by fingerprint.
+``p256_certificate_issued`` identifies the issued leaf by subject and serial
+number and also covers certificates issued outside ACME.
+
 If issuance rolls back after the signer returns a certificate, RMAPI attempts to
 revoke it once the database confirms it was never saved. If the commit outcome
 cannot be established, RMAPI logs the incident and retains the certificate
