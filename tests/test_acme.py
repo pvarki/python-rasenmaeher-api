@@ -430,8 +430,8 @@ async def test_apple_acme_issuance(
             return await sign_csr(pem)
 
         attempts: list[str] = []
+        keycloak_calls = 0
         first_retry_started = asyncio.Event()
-        other_retry_finished = asyncio.Event()
         release_first_retry = asyncio.Event()
         original_product = productapihelpers._method_to_product
 
@@ -442,22 +442,26 @@ async def test_apple_acme_issuance(
                 return await original_product(product, method, url, data, schema)
             assert method == "post"
             assert schema is OperationResultResponse
-            first_attempt = product not in attempts
             attempts.append(product)
-            if first_attempt and product == "fake":
-                return None
-            if first_attempt and product == "nonexistent":
-                return OperationResultResponse(success=False)
+            # Undelivered product notifications must not leave provisioning incomplete.
             if product == "fake":
+                return None
+            return OperationResultResponse(success=product != "nonexistent")
+
+        async def provision_keycloak(_user: Any, *, resume: bool) -> None:
+            nonlocal keycloak_calls
+            assert resume
+            keycloak_calls += 1
+            if keycloak_calls == 1:
+                raise RuntimeError("Keycloak temporarily unavailable")
+            if keycloak_calls == 2:
                 first_retry_started.set()
                 await release_first_retry.wait()
-            elif product == "nonexistent":
-                other_retry_finished.set()
-            return OperationResultResponse(success=True)
 
         retry_url = f"/api/v1/enrollment/{callsign}/retry-provisioning"
         assert (await admin.post(retry_url)).status_code == 404
         monkeypatch.setattr(productapihelpers, "_method_to_product", provision_product)
+        monkeypatch.setattr(acme.KCClient, "create_kc_user", AsyncMock(side_effect=provision_keycloak))
         monkeypatch.setattr(people_db, "sign_csr", fail_once)
         assert (await apple.send(finalize, request)).status_code == 503
         with pytest.raises(NotFound):
@@ -511,7 +515,8 @@ async def test_apple_acme_issuance(
         assert status.json()["status"] == EnrollmentState.APPROVED
 
         await TaskMaster.singleton().wait_all(timeout=15)
-        assert sorted(attempts) == ["fake", "interoptest", "nonexistent"]
+        assert keycloak_calls == 1
+        assert attempts == []
         assert (await client.post(retry_url)).status_code == 403
         assert (await tilauspalvelu_jwt_user_client.post(retry_url)).status_code == 403
         product_headers = {"X-ClientCert-DN": f"CN=fake.{urlsplit(ORIGIN).hostname},O=N/A"}
@@ -560,9 +565,8 @@ async def test_apple_acme_issuance(
             retry = asyncio.create_task(admin_http.post(retry_url))
             try:
                 await asyncio.wait_for(first_retry_started.wait(), timeout=10)
-                await asyncio.wait_for(other_retry_finished.wait(), timeout=10)
                 progress = read_with_locks()
-                assert "product:nonexistent" in progress[ACME_PROVISIONING_KEY]["done"]
+                assert progress[ACME_PROVISIONING_KEY]["status"] == "pending"
                 assert progress[ACME_OPERATION_KEY]["owner"] != "abandoned"
                 with pytest.raises(BackendError, match="lease expired"):
                     acme._save_provisioning(issued_id, person.pk, "abandoned", [], status=None, release=True)
@@ -572,7 +576,8 @@ async def test_apple_acme_issuance(
                 release_first_retry.set()
                 (await retry).raise_for_status()
         (await admin.post(retry_url)).raise_for_status()
-        assert sorted(attempts) == ["fake", "fake", "interoptest", "nonexistent", "nonexistent"]
+        assert keycloak_calls == 2
+        assert sorted(attempts) == ["fake", "interoptest", "nonexistent"]
         response = await admin.get(list_item_url)
         response.raise_for_status()
         assert "provisioning_status" not in response.json()["callsign_list"][0]
@@ -616,7 +621,7 @@ async def test_apple_acme_issuance(
             ("acme_csr_pinned", "awaiting_acme", "success", 1),
             ("acme_certificate_issued", "approved", "success", 1),
             ("acme_provisioning_started", "approved", "success", 2),
-            ("acme_provisioning_step", "approved", "success", 5),
+            ("acme_provisioning_step", "approved", "success", 2),
             ("acme_provisioning_failed", "approved", "failure", 1),
             ("acme_provisioning_completed", "approved", "success", 1),
             ("acme_provisioning_cancelled", "approved", "success", 1),
@@ -629,7 +634,7 @@ async def test_apple_acme_issuance(
                 assert event["event.outcome"] == outcome
         assert sorted(
             event["provisioning_step"] for event in audits if event["event.action"] == "acme_provisioning_step"
-        ) == ["keycloak", "pfx", "product:fake", "product:interoptest", "product:nonexistent"]
+        ) == ["keycloak", "pfx"]
         failures = {
             (event["event.action"], event.get("error_code")) for event in audits if event["event.outcome"] == "failure"
         }

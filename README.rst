@@ -136,7 +136,9 @@ After certificate issuance, the admin enrollment list at
 ``failed``, or ``stale``. An administrator can call
 ``POST /api/v1/enrollment/{callsign}/retry-provisioning`` to resume setup
 using the issued certificate. A successful retry clears the marker. If
-setup still fails, the API returns ``503`` and retains the marker.
+setup still fails, the API returns ``503`` and retains the marker. Only
+Keycloak and PFX setup can fail provisioning. Products are notified once
+and an undelivered notification is only logged.
 
 Provisioning and revocation commit a two-minute ownership claim before
 calling Keycloak, OCSP, or products. Each request stops waiting for
@@ -146,9 +148,7 @@ fails promptly while the claim is active. Revoking the identity clears the provi
 provisioning retries return ``404``.
 
 Keycloak reconciliation uses the issued user's UUID email and callsign
-to recover existing setup. Each successful product acknowledgment is
-saved against the current claim. If a timeout or crash leaves a product's
-outcome uncertain, that product may receive the same user UUID on retry.
+to recover existing setup.
 
 
 Backend services manifest

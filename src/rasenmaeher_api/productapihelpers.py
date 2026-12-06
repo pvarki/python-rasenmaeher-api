@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 import aiohttp
@@ -30,12 +30,9 @@ async def post_to_all_products(
     collect_responses: bool = True,
     *,
     exclude: Collection[str] = (),
-    on_response: Callable[[str, pydantic.BaseModel | None], None] | None = None,
 ) -> dict[str, pydantic.BaseModel | None] | None:
     """Call the given POST endpoint on the requested products in the manifest."""
-    return await _method_to_all_products(
-        "post", url_suffix, data, response_schema, collect_responses, exclude=exclude, on_response=on_response
-    )
+    return await _method_to_all_products("post", url_suffix, data, response_schema, collect_responses, exclude=exclude)
 
 
 async def put_to_all_products(
@@ -81,7 +78,6 @@ async def _method_to_all_products(
     collect_responses: bool = True,
     *,
     exclude: Collection[str] = (),
-    on_response: Callable[[str, pydantic.BaseModel | None], None] | None = None,
 ) -> dict[str, pydantic.BaseModel | None] | None:
     """Call the given endpoint on the requested products in the manifest."""
     if not check_kraftwerk_manifest():
@@ -97,10 +93,7 @@ async def _method_to_all_products(
         """Do one call"""
         nonlocal url_suffix, methodname, response_schema, data
         try:
-            response = await _method_to_product(name, methodname, url_suffix, data, response_schema)
-            if on_response is not None:
-                on_response(name, response)
-            return name, response
+            return name, await _method_to_product(name, methodname, url_suffix, data, response_schema)
         except Exception:
             LOGGER.exception("Unhandled exception")
             return name, None

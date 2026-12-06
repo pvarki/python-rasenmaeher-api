@@ -11,7 +11,6 @@ from typing import Any
 
 from libadvian.tasks import TaskMaster
 from libpvarki.schemas.generic import OperationResultResponse
-from pydantic import BaseModel
 from sqlalchemy import ColumnElement, and_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
@@ -358,19 +357,39 @@ def _save_provisioning(
             enrollment.commit_with_audit(session, "acme_provisioning_step", provisioning_step=done[-1])
 
 
+async def _notify_products_created(order_id: uuid.UUID, person: Person, deadline: float) -> None:
+    """Tell products about the identity once, logging what was not delivered instead of failing provisioning."""
+    try:
+        async with asyncio.timeout(max(deadline - time.time(), 0)):
+            results = await post_to_all_products(
+                "api/v1/users/created", person.productapidata.model_dump(), OperationResultResponse
+            )
+    except Exception:
+        LOGGER.exception("Could not notify products about ACME enrollment %s", order_id)
+        return
+    if results is None:
+        LOGGER.warning("Products manifest unavailable, ACME enrollment %s was not sent to products", order_id)
+        return
+    undelivered = sorted(
+        name
+        for name, response in results.items()
+        if not isinstance(response, OperationResultResponse) or not response.success
+    )
+    if undelivered:
+        LOGGER.warning("ACME enrollment %s was not delivered to products: %s", order_id, ", ".join(undelivered))
+
+
 async def retry_provisioning(order_id: uuid.UUID) -> bool:
-    """Finish provisioning without holding database locks across network calls."""
+    """Finish provisioning without holding database locks across network calls.
+
+    Keycloak and the PFX bundle must succeed. Product notifications are sent once and their failures only logged,
+    as for identities created without ACME, so an unavailable product never leaves provisioning incomplete.
+    """
     claim = _claim_provisioning(order_id)
     if claim is None:
         return True
     person, done, owner, deadline = claim
     person_id = person.pk
-
-    def checkpoint_product(name: str, response: BaseModel | None) -> None:
-        if isinstance(response, OperationResultResponse) and response.success:
-            step = f"product:{name}"
-            _save_provisioning(order_id, person_id, owner, [*done, step])
-            done.append(step)
 
     keep_claim = False
     try:
@@ -390,24 +409,6 @@ async def retry_provisioning(order_id: uuid.UUID) -> bool:
                 await person.create_pfx()
                 _save_provisioning(order_id, person_id, owner, [*done, "pfx"])
                 done.append("pfx")
-            keep_claim = True
-            results = await post_to_all_products(
-                "api/v1/users/created",
-                person.productapidata.model_dump(),
-                OperationResultResponse,
-                exclude={step.removeprefix("product:") for step in done if step.startswith("product:")},
-                on_response=checkpoint_product,
-            )
-            keep_claim = results is not None and any(response is None for response in results.values())
-            if results is None:
-                raise BackendError("Products manifest unavailable")
-            failed = [
-                name
-                for name, response in results.items()
-                if not isinstance(response, OperationResultResponse) or not response.success
-            ]
-            if failed:
-                raise BackendError(f"Product provisioning failed for {', '.join(failed)}")
     except Exception as exc:
         LOGGER.exception("Post-issuance provisioning failed for ACME enrollment %s", order_id)
         # A timed-out remote call may still be running after the client exits.
@@ -415,5 +416,7 @@ async def retry_provisioning(order_id: uuid.UUID) -> bool:
             order_id, person_id, owner, done, status="failed", release=not (keep_claim or isinstance(exc, TimeoutError))
         )
         return False
+    # The claim is held until products are notified, so a revocation cannot overtake the creation notice.
+    await _notify_products_created(order_id, person, deadline)
     _save_provisioning(order_id, person_id, owner, done, status=None, release=True)
     return True
