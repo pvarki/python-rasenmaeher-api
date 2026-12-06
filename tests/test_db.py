@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from flaky import flaky  # type: ignore[import-untyped]
 from libadvian.binpackers import uuid_to_b64
 from multikeyjwt import Verifier
+from sqlalchemy import inspect
 
 from rasenmaeher_api.cert.backend import get_crl
 from rasenmaeher_api.db import (
@@ -29,6 +30,8 @@ from rasenmaeher_api.db import (
     Person,
     SeenToken,
 )
+from rasenmaeher_api.db.dbinit import init_db
+from rasenmaeher_api.db.nonces import ACME_EXPIRY_INDEX
 from rasenmaeher_api.db.errors import (
     BackendError,
     CallsignReserved,
@@ -593,3 +596,13 @@ def test_callsignreserved_detail_is_explicit() -> None:
     """Only the detail keyword reaches the client, positional messages stay internal"""
     assert CallsignReserved("internal: db said no").detail == "Forbidden"
     assert CallsignReserved("Service CN used as callsign", detail="Callsign reserved").detail == "Callsign reserved"
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("dbinit_sess")
+async def test_init_restores_expiry_index() -> None:
+    """An existing replay table gets the retention index on the next startup."""
+    engine = EngineWrapper.singleton().engine
+    assert engine is not None
+    ACME_EXPIRY_INDEX.drop(engine)
+    await init_db()
+    assert inspect(engine).has_index("seentokens", "ix_seentokens_acme_created", schema="raesenmaeher")

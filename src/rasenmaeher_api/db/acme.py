@@ -7,33 +7,39 @@ import secrets
 import uuid
 from typing import Any
 
+from sqlalchemy import ColumnElement, and_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
-from sqlmodel import Session, col, delete, select
+from sqlmodel import Session, col, delete, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 
-from ..cert.acme import ACMEError, validate_device_csr
+from ..cert.acme import ACMEError, b64url, validate_device_csr
 from .engine import EngineWrapper
 from .enrollments import ACME_CLIENT_IDENTIFIER_KEY, ACME_ORDER_KEY, Enrollment, EnrollmentState
 from .errors import BackendError, CallsignReserved
-from .nonces import SeenToken
+from .nonces import ACCOUNT_PREFIX, ACME_NONCE, ACME_UNUSED_ACCOUNT, NONCE_PREFIX, SeenToken
 from .people import Person
 
 LOGGER = logging.getLogger(__name__)
 NONCE_LIFETIME = datetime.timedelta(minutes=10)
-NONCE_PREFIX = "acme-nonce:"
-ACCOUNT_PREFIX = "acme-account:"
+ACCOUNT_LIFETIME = datetime.timedelta(hours=24)
 
 
-def issue_nonce(prune: bool = False) -> str:
-    """Mint a short-lived nonce shared by every API worker."""
-    now = datetime.datetime.now(datetime.UTC)
-    nonce = f"{int(now.timestamp()):010d}-{secrets.token_urlsafe(24)}"
+def _account_cutoff() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC) - ACCOUNT_LIFETIME
+
+
+def _expired_account(cutoff: datetime.datetime) -> ColumnElement[bool]:
+    return and_(col(SeenToken.created) <= cutoff, ACME_UNUSED_ACCOUNT)
+
+
+def issue_nonce() -> str:
+    """Mint a nonce and discard expired ACME nonces and unused accounts."""
+    nonce = b64url(secrets.token_bytes(32))
+    cutoff = datetime.datetime.now(datetime.UTC) - NONCE_LIFETIME
     with EngineWrapper.get_session() as session:
-        if prune:
-            cutoff = int((now - NONCE_LIFETIME).timestamp())
-            token = col(SeenToken.token)
-            session.exec(delete(SeenToken).where(token >= NONCE_PREFIX, token < f"{NONCE_PREFIX}{cutoff:010d}-"))
+        session.exec(delete(SeenToken).where(ACME_NONCE, col(SeenToken.created) <= cutoff))
+        session.exec(delete(SeenToken).where(_expired_account(_account_cutoff())))
         session.add(SeenToken(token=f"{NONCE_PREFIX}{nonce}"))
         session.commit()
     return nonce
@@ -57,18 +63,27 @@ def account_exists(account: str) -> bool:
     """Check whether a public account key was registered."""
     with EngineWrapper.get_session() as session:
         return (
-            session.exec(select(SeenToken.pk).where(SeenToken.token == f"{ACCOUNT_PREFIX}{account}")).first()
+            session.exec(
+                select(SeenToken.pk).where(
+                    SeenToken.token == f"{ACCOUNT_PREFIX}{account}", ~_expired_account(_account_cutoff())
+                )
+            ).first()
             is not None
         )
 
 
 def register_account(account: str) -> bool:
-    """Register the public key once across concurrent requests."""
+    """Register a new or expired public key once across concurrent requests."""
+    now = datetime.datetime.now(datetime.UTC)
     with EngineWrapper.get_session() as session:
         created = session.exec(
             insert(SeenToken)
-            .values(pk=uuid.uuid4(), token=f"{ACCOUNT_PREFIX}{account}", auditmeta={})
-            .on_conflict_do_nothing(index_elements=[col(SeenToken.token)])
+            .values(pk=uuid.uuid4(), token=f"{ACCOUNT_PREFIX}{account}", auditmeta={}, created=now)
+            .on_conflict_do_update(
+                index_elements=[col(SeenToken.token)],
+                set_={"created": now},
+                where=_expired_account(now - ACCOUNT_LIFETIME),
+            )
             .returning(col(SeenToken.pk))
         ).first()
         session.commit()
@@ -118,6 +133,15 @@ def new_order(identifier: str, account: str) -> Enrollment:
         if order_data(enrollment):
             return _check_order(enrollment, account)
         _check_approval(enrollment)
+        # Updating the account row makes cleanup recheck the activation marker after a concurrent bind.
+        activated = session.exec(
+            update(SeenToken)
+            .where(col(SeenToken.token) == f"{ACCOUNT_PREFIX}{account}", ~_expired_account(_account_cutoff()))
+            .values(auditmeta=col(SeenToken.auditmeta).concat({"active": True}))
+            .returning(col(SeenToken.pk))
+        ).first()
+        if activated is None:
+            raise ACMEError("accountDoesNotExist", "Unknown ACME account")
         enrollment.extra = {
             **enrollment.extra,
             ACME_ORDER_KEY: {"account": account, "token": secrets.token_urlsafe(32)},
