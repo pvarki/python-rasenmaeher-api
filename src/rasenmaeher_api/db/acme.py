@@ -1,12 +1,17 @@
 """Persist ACME accounts, replay nonces, and the single order on each approved enrollment."""
 
+import asyncio
 import datetime
 import hashlib
 import logging
 import secrets
+import time
 import uuid
 from typing import Any
 
+from libadvian.tasks import TaskMaster
+from libpvarki.schemas.generic import OperationResultResponse
+from pydantic import BaseModel
 from sqlalchemy import ColumnElement, and_
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import OperationalError
@@ -14,9 +19,18 @@ from sqlmodel import Session, col, delete, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 
 from ..cert.acme import ACMEError, b64url, validate_device_csr
+from ..kchelpers import KCClient, KCUserData
+from ..productapihelpers import post_to_all_products
 from .engine import EngineWrapper
-from .enrollments import ACME_CLIENT_IDENTIFIER_KEY, ACME_ORDER_KEY, Enrollment, EnrollmentState
-from .errors import BackendError, CallsignReserved
+from .enrollments import (
+    ACME_CLIENT_IDENTIFIER_KEY,
+    ACME_OPERATION_KEY,
+    ACME_ORDER_KEY,
+    ACME_PROVISIONING_KEY,
+    Enrollment,
+    EnrollmentState,
+)
+from .errors import BackendError, CallsignReserved, NotFound
 from .nonces import ACCOUNT_PREFIX, ACME_NONCE, ACME_UNUSED_ACCOUNT, NONCE_PREFIX, SeenToken
 from .people import Person
 
@@ -215,6 +229,13 @@ async def finalize_order(order_id: uuid.UUID, account: str, csr_der: bytes) -> E
                 enrollment.csr = csr_pem
                 enrollment.person = person.pk
                 enrollment.state = EnrollmentState.APPROVED
+                enrollment.extra = {
+                    **enrollment.extra,
+                    ACME_ORDER_KEY: {
+                        **order_data(enrollment),
+                        ACME_PROVISIONING_KEY: {"status": "pending", "done": []},
+                    },
+                }
                 session.add(enrollment)
                 session.commit()
         except CallsignReserved as exc:
@@ -222,9 +243,133 @@ async def finalize_order(order_id: uuid.UUID, account: str, csr_der: bytes) -> E
         except BackendError as exc:
             raise ACMEError("serverInternal", "The certificate signer could not complete issuance", 503) from exc
         session.refresh(enrollment)
-        session.refresh(person)
-    try:
-        await person.complete_provisioning()
-    except Exception:
-        LOGGER.exception("Post-issuance provisioning failed for ACME enrollment %s", order_id)
+    TaskMaster.singleton().create_task(_start_provisioning(order_id))
     return enrollment
+
+
+async def _start_provisioning(order_id: uuid.UUID) -> None:
+    try:
+        await retry_provisioning(order_id)
+    except NotFound:
+        # Revocation can finish before the background task starts.
+        return
+    except Exception:
+        LOGGER.exception("Could not start ACME provisioning for enrollment %s", order_id)
+
+
+def _claim_provisioning(order_id: uuid.UUID) -> tuple[Person, list[str], str, float] | None:
+    with EngineWrapper.get_session() as session:
+        enrollment = _locked(session, select(Enrollment).where(Enrollment.pk == order_id))
+        if (
+            enrollment is None
+            or enrollment.deleted is not None
+            or enrollment.state != EnrollmentState.APPROVED
+            or enrollment.person is None
+            or enrollment.acme_client_identifier is None
+        ):
+            raise NotFound()
+        Person.lock_provisioning(session, enrollment.person)
+        person = session.get(Person, enrollment.person)
+        if person is None or person.deleted is not None:
+            enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, None)
+            session.commit()
+            raise NotFound()
+        provisioning = order_data(enrollment).get(ACME_PROVISIONING_KEY)
+        if provisioning is None:
+            return None
+        claim = enrollment.claim_acme_operation()
+        if claim is None:
+            raise ACMEError("serverInternal", "Identity provisioning is in progress. Retry shortly.", 503)
+        done: list[str] = list(provisioning["done"])
+        enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, {"status": "pending", "done": done})
+        session.commit()
+        session.refresh(person)
+        return person, done, *claim
+
+
+def _save_provisioning(
+    order_id: uuid.UUID,
+    person_id: uuid.UUID,
+    owner: str,
+    done: list[str],
+    *,
+    status: str | None = "pending",
+    release: bool = False,
+    kcdata: KCUserData | None = None,
+) -> None:
+    with EngineWrapper.get_session() as session:
+        Person.lock_provisioning(session, person_id)
+        enrollment = session.get(Enrollment, order_id)
+        if enrollment is None or not enrollment.owns_acme_operation(owner):
+            raise BackendError("ACME provisioning lease expired")
+        if kcdata is not None:
+            person = session.get(Person, person_id)
+            if person is None or person.deleted is not None:
+                raise NotFound()
+            person.set_keycloak_data(kcdata.kc_data)
+        progress = {"status": status, "done": list(done)} if status is not None else None
+        enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, progress)
+        if release:
+            enrollment.set_acme_order_value(ACME_OPERATION_KEY, None)
+        session.commit()
+
+
+async def retry_provisioning(order_id: uuid.UUID) -> bool:
+    """Finish provisioning without holding database locks across network calls."""
+    claim = _claim_provisioning(order_id)
+    if claim is None:
+        return True
+    person, done, owner, deadline = claim
+    person_id = person.pk
+
+    def checkpoint_product(name: str, response: BaseModel | None) -> None:
+        if isinstance(response, OperationResultResponse) and response.success:
+            step = f"product:{name}"
+            _save_provisioning(order_id, person_id, owner, [*done, step])
+            done.append(step)
+
+    keep_claim = False
+    try:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            raise TimeoutError("ACME provisioning execution deadline reached")
+        async with asyncio.timeout(remaining):
+            if not person.certfile.exists():
+                raise BackendError("Issued certificate file unavailable")
+            if "keycloak" not in done:
+                keep_claim = True
+                kcdata = await KCClient.singleton().create_kc_user(await person.get_kcdata(), resume=True)
+                keep_claim = False
+                _save_provisioning(order_id, person_id, owner, [*done, "keycloak"], kcdata=kcdata)
+                done.append("keycloak")
+            if "pfx" not in done:
+                await person.create_pfx()
+                _save_provisioning(order_id, person_id, owner, [*done, "pfx"])
+                done.append("pfx")
+            keep_claim = True
+            results = await post_to_all_products(
+                "api/v1/users/created",
+                person.productapidata.model_dump(),
+                OperationResultResponse,
+                exclude={step.removeprefix("product:") for step in done if step.startswith("product:")},
+                on_response=checkpoint_product,
+            )
+            keep_claim = results is not None and any(response is None for response in results.values())
+            if results is None:
+                raise BackendError("Products manifest unavailable")
+            failed = [
+                name
+                for name, response in results.items()
+                if not isinstance(response, OperationResultResponse) or not response.success
+            ]
+            if failed:
+                raise BackendError(f"Product provisioning failed for {', '.join(failed)}")
+    except Exception as exc:
+        LOGGER.exception("Post-issuance provisioning failed for ACME enrollment %s", order_id)
+        # A timed-out remote call may still be running after the client exits.
+        _save_provisioning(
+            order_id, person_id, owner, done, status="failed", release=not (keep_claim or isinstance(exc, TimeoutError))
+        )
+        return False
+    _save_provisioning(order_id, person_id, owner, done, status=None, release=True)
+    return True

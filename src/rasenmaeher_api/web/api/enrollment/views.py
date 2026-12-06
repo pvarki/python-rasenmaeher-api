@@ -13,8 +13,8 @@ from multikeyjwt import Issuer
 from multikeyjwt import config as jwtconfig
 
 from ....cert.acme import ACMEError
-from ....db import Enrollment, EnrollmentPool, Person
-from ....db.errors import CallsignReserved, NotFound
+from ....db import Enrollment, EnrollmentPool, Person, acme
+from ....db.errors import BackendError, CallsignReserved, NotFound
 from ....rmsettings import RMSettings
 from ..acme.protocol import acme_url
 from ..middleware.datatypes import MTLSorJWTPayload, MTLSorJWTPayloadType
@@ -239,7 +239,7 @@ async def get_acme_profile(request: Request) -> Response:
     response_model=EnrollmentListOut,
     dependencies=[Depends(ValidUser(auto_error=True, require_roles=["admin"]))],
 )
-async def request_enrollment_list(code: str | None = None) -> EnrollmentListOut:
+async def request_enrollment_list(request: Request, code: str | None = None) -> EnrollmentListOut:
     """
     /list
     Return users/callsign/enrollments. If 'accepted' has something else than '', it has been accepted.
@@ -247,7 +247,7 @@ async def request_enrollment_list(code: str | None = None) -> EnrollmentListOut:
     if ?code= is given the results are filtered by that approvecode
     """
 
-    enrollments: list[Enrollment] = []
+    enrollments = []
     if code:
         try:
             enrollments.append(await Enrollment.by_approvecode(code))
@@ -261,6 +261,11 @@ async def request_enrollment_list(code: str | None = None) -> EnrollmentListOut:
         record = {"callsign": enrollment.callsign, "approvecode": code or "", "state": enrollment.state}
         if (expires_at := enrollment.acme_authorization_expires_at) is not None:
             record["acme_authorization_expires_at"] = expires_at.isoformat()
+        if (
+            request.state.person is not None
+            and (provisioning_status := enrollment.acme_provisioning_status) is not None
+        ):
+            record["provisioning_status"] = provisioning_status
         result_list.append(record)
     return EnrollmentListOut(callsign_list=result_list)
 
@@ -537,6 +542,38 @@ async def post_enrollment_accept(
     )
 
     return OperationResultResponse(success=True, extra=f"Approved {pending_enrollment.callsign}")
+
+
+@ENROLLMENT_ROUTER.post(
+    "/{callsign}/retry-provisioning",
+    response_model=OperationResultResponse,
+    dependencies=[Depends(ValidUser(auto_error=True, require_roles=["admin"]))],
+)
+async def retry_acme_provisioning(request: Request, callsign: str) -> OperationResultResponse:
+    """Retry incomplete provisioning for an issued ACME enrollment."""
+    if request.state.person is None:
+        raise HTTPException(status_code=403, detail="An administrator account is required")
+    try:
+        enrollment = await Enrollment.by_callsign(callsign)
+        success = await acme.retry_provisioning(enrollment.pk)
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail="No active issued ACME enrollment found") from exc
+    except BackendError as exc:
+        raise HTTPException(status_code=503, detail="ACME provisioning remains incomplete") from exc
+    except ACMEError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    LOGGER.audit(  # type: ignore[attr-defined]
+        "ACME provisioning retry",
+        extra=build_audit_extra(
+            action="acme_provisioning_retry",
+            outcome="success" if success else "failure",
+            target=enrollment.callsign,
+            request=request,
+        ),
+    )
+    if not success:
+        raise HTTPException(status_code=503, detail="ACME provisioning remains incomplete")
+    return OperationResultResponse(success=True)
 
 
 @ENROLLMENT_ROUTER.post(

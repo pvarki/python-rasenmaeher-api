@@ -1,11 +1,14 @@
 """Exercise the Apple ACME flow through the public API and the configured CA."""
 
+import asyncio
 import datetime
 import json
 import plistlib
 import secrets
+import time
 import uuid
 from typing import Any
+from unittest.mock import AsyncMock
 from urllib.parse import urlsplit
 
 import httpx
@@ -16,14 +19,25 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from fastapi import FastAPI
+from libadvian.tasks import TaskMaster
+from libpvarki.schemas.generic import OperationResultResponse
+from pydantic import BaseModel
+from sqlmodel import select
 
+from rasenmaeher_api import productapihelpers
 from rasenmaeher_api.cert.acme import ACMEError, b64url, decode_b64url
 from rasenmaeher_api.cert.backend import sign_csr
 from rasenmaeher_api.cert.errors import CertError
 from rasenmaeher_api.db import EngineWrapper, Enrollment, EnrollmentState, Person, acme
 from rasenmaeher_api.db import people as people_db
-from rasenmaeher_api.db.enrollments import ACME_AUTHORIZATION_LIFETIME, ACME_CLIENT_IDENTIFIER_KEY
-from rasenmaeher_api.db.errors import NotFound
+from rasenmaeher_api.db.enrollments import (
+    ACME_AUTHORIZATION_LIFETIME,
+    ACME_CLIENT_IDENTIFIER_KEY,
+    ACME_OPERATION_KEY,
+    ACME_ORDER_KEY,
+    ACME_PROVISIONING_KEY,
+)
+from rasenmaeher_api.db.errors import BackendError, NotFound
 from rasenmaeher_api.db.nonces import SeenToken
 
 ORIGIN = "https://localmaeher.dev.pvarki.fi"
@@ -202,9 +216,12 @@ async def test_acme_account_retention(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.usefixtures("dbinit_sess")
 @pytest.mark.parametrize("app_instance", ["RSA"], indirect=True)
 async def test_apple_acme_issuance(
-    app_instance: FastAPI, tilauspalvelu_jwt_admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    app_instance: FastAPI,
+    tilauspalvelu_jwt_admin_client: TestClient,
+    tilauspalvelu_jwt_user_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Issue once for the approved profile and recover from a signer failure with the same CSR."""
+    """Issue once for an approved profile and recover from signer and provisioning failures."""
     admin = tilauspalvelu_jwt_admin_client
     invite = await admin.post("/api/v1/enrollment/invitecode/create")
     invite.raise_for_status()
@@ -300,6 +317,35 @@ async def test_apple_acme_issuance(
                 raise CertError("Signer temporarily unavailable")
             return await sign_csr(pem)
 
+        attempts: list[str] = []
+        first_retry_started = asyncio.Event()
+        other_retry_finished = asyncio.Event()
+        release_first_retry = asyncio.Event()
+        original_product = productapihelpers._method_to_product
+
+        async def provision_product(
+            product: str, method: str, url: str, data: dict[str, Any] | None, schema: type[BaseModel]
+        ) -> BaseModel | None:
+            if data is None or data.get("callsign") != callsign or url != "api/v1/users/created":
+                return await original_product(product, method, url, data, schema)
+            assert method == "post"
+            assert schema is OperationResultResponse
+            first_attempt = product not in attempts
+            attempts.append(product)
+            if first_attempt and product == "fake":
+                return None
+            if first_attempt and product == "nonexistent":
+                return OperationResultResponse(success=False)
+            if product == "fake":
+                first_retry_started.set()
+                await release_first_retry.wait()
+            elif product == "nonexistent":
+                other_retry_finished.set()
+            return OperationResultResponse(success=True)
+
+        retry_url = f"/api/v1/enrollment/{callsign}/retry-provisioning"
+        assert (await admin.post(retry_url)).status_code == 404
+        monkeypatch.setattr(productapihelpers, "_method_to_product", provision_product)
         monkeypatch.setattr(people_db, "sign_csr", fail_once)
         assert (await apple.send(finalize, request)).status_code == 503
         with pytest.raises(NotFound):
@@ -334,6 +380,105 @@ async def test_apple_acme_issuance(
         assert (await other.send(finalized.json()["certificate"])).status_code == 403
         status = await client.get(f"/api/v1/enrollment/status?callsign={callsign}", headers=auth)
         assert status.json()["status"] == EnrollmentState.APPROVED
+
+        await TaskMaster.singleton().wait_all(timeout=15)
+        assert sorted(attempts) == ["fake", "interoptest", "nonexistent"]
+        assert (await client.post(retry_url)).status_code == 403
+        assert (await tilauspalvelu_jwt_user_client.post(retry_url)).status_code == 403
+        product_headers = {"X-ClientCert-DN": f"CN=fake.{urlsplit(ORIGIN).hostname},O=N/A"}
+        assert (await client.post(retry_url, headers=product_headers)).status_code == 403
+        listing = "/api/v1/enrollment/list"
+        product_list = await client.get(listing, headers=product_headers)
+        product_list.raise_for_status()
+        assert all("provisioning_status" not in row for row in product_list.json()["callsign_list"])
+        response = await admin.get(listing)
+        response.raise_for_status()
+        assert (
+            next(row for row in response.json()["callsign_list"] if row["callsign"] == callsign)["provisioning_status"]
+            == "failed"
+        )
+
+        issued = await Enrollment.by_callsign(callsign)
+        assert issued.has_live_acme_operation()
+        assert (await admin.post(retry_url)).status_code == 503
+        issued_id = issued.pk
+        with EngineWrapper.get_session() as session:
+            order_meta = acme.order_data(issued)
+            order_meta[ACME_PROVISIONING_KEY]["status"] = "pending"
+            issued.extra = {
+                **issued.extra,
+                ACME_ORDER_KEY: {
+                    **order_meta,
+                    ACME_OPERATION_KEY: {"owner": "abandoned", "expires_at": time.time() - 1},
+                },
+            }
+            session.add(issued)
+            session.commit()
+        list_item_url = f"{listing}?code={approval['approvecode']}"
+        assert (await admin.get(list_item_url)).json()["callsign_list"][0]["provisioning_status"] == "stale"
+
+        def read_with_locks() -> dict[str, Any]:
+            with EngineWrapper.get_session() as session:
+                Person.lock_provisioning(session, person.pk)
+                locked = session.exec(
+                    select(Enrollment).where(Enrollment.pk == issued_id).with_for_update(nowait=True)
+                ).one()
+                return acme.order_data(locked)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_instance), base_url=ORIGIN, headers=admin.headers
+        ) as admin_http:
+            retry = asyncio.create_task(admin_http.post(retry_url))
+            try:
+                await asyncio.wait_for(first_retry_started.wait(), timeout=10)
+                await asyncio.wait_for(other_retry_finished.wait(), timeout=10)
+                progress = read_with_locks()
+                assert "product:nonexistent" in progress[ACME_PROVISIONING_KEY]["done"]
+                assert progress[ACME_OPERATION_KEY]["owner"] != "abandoned"
+                with pytest.raises(BackendError, match="lease expired"):
+                    acme._save_provisioning(issued_id, person.pk, "abandoned", [], status=None, release=True)
+                assert (await admin_http.post(retry_url)).status_code == 503
+                assert (await admin_http.delete(f"/api/v1/people/{callsign}")).status_code == 409
+            finally:
+                release_first_retry.set()
+                (await retry).raise_for_status()
+        (await admin.post(retry_url)).raise_for_status()
+        assert sorted(attempts) == ["fake", "fake", "interoptest", "nonexistent", "nonexistent"]
+        response = await admin.get(list_item_url)
+        response.raise_for_status()
+        assert "provisioning_status" not in response.json()["callsign_list"][0]
+        assert signing_calls == 2
+        assert (await apple.send(finalized.json()["certificate"])).content == package.content
+
+        issued = await Enrollment.by_callsign(callsign)
+        with EngineWrapper.get_session() as session:
+            issued.extra = {
+                **issued.extra,
+                ACME_ORDER_KEY: {**acme.order_data(issued), ACME_PROVISIONING_KEY: {"status": "failed", "done": []}},
+            }
+            session.add(issued)
+            session.commit()
+        revoke = AsyncMock(side_effect=[CertError("CA temporarily unavailable"), None])
+
+        async def verify_revoke_callback(_person: Person, *, resume_keycloak: bool) -> None:
+            assert resume_keycloak
+            state = read_with_locks()
+            assert ACME_OPERATION_KEY in state
+            assert ACME_PROVISIONING_KEY not in state
+
+        notify_revoked = AsyncMock(side_effect=verify_revoke_callback)
+        monkeypatch.setattr(people_db, "revoke_pem", revoke)
+        monkeypatch.setattr(people_db, "user_revoked", notify_revoked)
+        response = await admin.delete(f"/api/v1/people/{callsign}")
+        response.raise_for_status()
+        assert response.json()["success"] is False
+        notify_revoked.assert_not_awaited()
+        assert ACME_PROVISIONING_KEY not in acme.order_data(await Enrollment.by_callsign(callsign))
+        assert (await admin.post(retry_url)).status_code == 404
+        assert (await apple.send(finalized.json()["certificate"])).status_code == 403
+        assert await person.revoke(x509.ReasonFlags.privilege_withdrawn)
+        assert revoke.await_count == 2
+        notify_revoked.assert_awaited_once()
 
         stale = f"acme{secrets.token_hex(4)}"
         expired = await client.post(

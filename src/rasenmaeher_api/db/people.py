@@ -4,10 +4,12 @@ import asyncio
 import datetime
 import logging
 import shutil
+import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Optional, Self
 
 import cryptography.x509
@@ -19,7 +21,8 @@ from libpvarki.schemas.generic import OperationResultResponse
 from libpvarki.schemas.product import UserCRUDRequest
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.sql import func
-from sqlmodel import Field, Session, SQLModel, select
+from sqlmodel import Field, Session, SQLModel, col, select
+from starlette.exceptions import HTTPException
 
 from ..cert.backend import ReasonTypes, refresh_ocsp, revoke_pem, sign_csr, validate_reason
 from ..kchelpers import KCClient, KCUserData
@@ -64,18 +67,7 @@ class Person(ORMBaseModel, table=True):
             if person.extra is None:
                 LOGGER.warning("self.extra was None for some reason, this should not happen")
                 person.extra = {}
-        # This *is* in correct indent
-        # Do not bother having second copy of local properties
-        for key in ("callsign", "certpem"):
-            if key not in kcdata:
-                continue
-            del kcdata[key]
-        person.extra.update(
-            {
-                "kc_uuid": kcdata["id"],
-                "kc_data": kcdata,
-            }
-        )
+        person.set_keycloak_data(kcdata)
         try:
             LOGGER.debug(f"Updating extra for {person.callsign}")
             with EngineWrapper.get_session() as session:
@@ -85,6 +77,11 @@ class Person(ORMBaseModel, table=True):
                 return person
         except Exception as exc:
             raise BackendError(str(exc)) from exc
+
+    def set_keycloak_data(self, kcdata: dict[str, Any]) -> None:
+        """Keep the reconciled Keycloak ID and metadata with the identity."""
+        kcdata = {key: value for key, value in kcdata.items() if key not in ("callsign", "certpem")}
+        self.extra = {**(self.extra or {}), "kc_uuid": kcdata["id"], "kc_data": kcdata}
 
     @classmethod
     async def by_pk_or_callsign(cls, inval: str | uuid.UUID, allow_deleted: bool = False) -> "Person":
@@ -105,6 +102,12 @@ class Person(ORMBaseModel, table=True):
             session.refresh(person)
         return await person.complete_provisioning()
 
+    @staticmethod
+    def _try_lock_callsign(session: Session, callsign: str) -> bool:
+        return bool(
+            session.exec(select(sa.func.pg_try_advisory_xact_lock(1, sa.func.hashtext(sa.func.lower(callsign))))).one()
+        )
+
     @classmethod
     @asynccontextmanager
     async def issue_cert(
@@ -116,16 +119,15 @@ class Person(ORMBaseModel, table=True):
             raise CallsignReserved("Service CN used as callsign", detail="Callsign reserved")
         if csrpem and not verify_csr(csrpem, callsign):
             raise CallsignReserved(detail="CSR subject or key usages not allowed for callsign")
-        locked = session.exec(
-            select(sa.func.pg_try_advisory_xact_lock(1, sa.func.hashtext(sa.func.lower(callsign))))
-        ).one()
         existing = select(cls.pk).where(sa.func.lower(cls.callsign) == sa.func.lower(callsign), cls.deleted == None)
-        if not locked or session.exec(existing).first() is not None:
+        if not cls._try_lock_callsign(session, callsign) or session.exec(existing).first() is not None:
             raise CallsignReserved()
 
         puuid = uuid.uuid4()
         certspath = Path(cnf.persistent_data_dir) / "private" / "people" / str(puuid)
         certspath.mkdir(parents=True, mode=PRIVDIR_MODE)
+        certpem = None
+        certserial = None
         try:
             newperson = Person(pk=puuid, callsign=callsign, certspath=str(certspath), extra=extra or {})
             session.add(newperson)
@@ -136,20 +138,36 @@ class Person(ORMBaseModel, table=True):
                 ckp = await async_create_keypair(newperson.privkeyfile, newperson.pubkeyfile, ktype=cnf.cert_key_type)
                 csrpem = await async_create_client_csr(ckp, newperson.csrfile, newperson.certsubject)
             certpem = (await sign_csr(csrpem)).replace("\\n", "\n")
-            newperson.certfile.write_text(certpem)
             leaf = cryptography.x509.load_pem_x509_certificate(certpem.encode())
-            newperson.cert_serial = str(leaf.serial_number)
-        except (Exception, asyncio.CancelledError) as exc:
-            shutil.rmtree(certspath)
-            if isinstance(exc, asyncio.CancelledError):
+            certserial = str(leaf.serial_number)
+            newperson.certfile.write_text(certpem)
+            newperson.cert_serial = certserial
+            yield newperson
+        except BaseException as exc:
+            try:
+                if certpem is None:
+                    shutil.rmtree(certspath)
+                else:
+                    session.rollback()
+                    # Reacquiring the lock proves the issuance transaction has finished.
+                    # A lost COMMIT response may still leave a committed Person.
+                    with EngineWrapper.get_session() as verification:
+                        if not cls._try_lock_callsign(verification, callsign):
+                            raise BackendError("Could not verify the outcome of the issuance transaction")
+                        committed = col(cls.pk) == puuid
+                        if certserial is not None:
+                            committed = committed | (col(cls.cert_serial) == certserial)
+                        if verification.exec(select(cls.pk).where(committed)).first() is None:
+                            await revoke_pem(certpem, cryptography.x509.ReasonFlags.cessation_of_operation)
+                            shutil.rmtree(certspath)
+            except Exception:
+                LOGGER.exception(
+                    "Could not clean up issuance for %s (identity %s, serial %s)", callsign, puuid, certserial
+                )
+            if not isinstance(exc, Exception):
                 raise
             LOGGER.exception("Certificate creation failed for %s", callsign)
             raise BackendError(str(exc)) from exc
-        try:
-            yield newperson
-        except BaseException:
-            shutil.rmtree(certspath)
-            raise
 
     async def complete_provisioning(self) -> "Person":
         """Post creation actions, in separate method for readability"""
@@ -179,34 +197,100 @@ class Person(ORMBaseModel, table=True):
                 p12bytes = convert_pem_to_pkcs12(self.certfile, self.privkeyfile, self.callsign, None, self.callsign)
             else:
                 p12bytes = convert_pem_to_pkcs12(self.certfile, None, self.callsign, None, self.callsign)
-            self.pfxfile.write_bytes(p12bytes)
+            with NamedTemporaryFile(dir=self.pfxfile.parent, delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+                try:
+                    temporary.write(p12bytes)
+                    temporary.close()
+                    temporary_path.replace(self.pfxfile)
+                finally:
+                    temporary_path.unlink(missing_ok=True)
 
         await asyncio.get_event_loop().run_in_executor(None, write_pfx)
         return self.pfxfile
 
-    async def revoke(self, reason: ReasonTypes) -> bool:
-        """Revokes the cert with given reason and makes user deleted see validate_reason for info on reasons"""
-        reason = validate_reason(reason)
+    @staticmethod
+    def lock_provisioning(session: Session, person_id: uuid.UUID) -> None:
+        """Serialize provisioning and revocation without blocking the event loop."""
+        locked = session.exec(select(sa.func.pg_try_advisory_xact_lock(2, sa.func.hashtext(str(person_id))))).one()
+        if not locked:
+            raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
+
+    def _mark_deleted(self, session: Session, reason: str | None = None) -> tuple[uuid.UUID, str, float] | None:
+        from .enrollments import ACME_PROVISIONING_KEY, Enrollment
+
+        self.lock_provisioning(session, self.pk)
+        session.add(self)
+        session.refresh(self)
+        enrollment = session.exec(select(Enrollment).where(Enrollment.person == self.pk)).first()
+        operation = None
+        if enrollment is not None and enrollment.acme_client_identifier is not None:
+            claim = enrollment.claim_acme_operation()
+            if claim is None:
+                raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
+            operation = (enrollment.pk, *claim)
+            enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, None)
+        if self.deleted is None:
+            self.deleted = datetime.datetime.now(datetime.UTC)
+            self.revoke_reason = reason
+        session.commit()
+        session.refresh(self)
+        return operation
+
+    @staticmethod
+    def _finish_revocation(operation: tuple[uuid.UUID, str, float]) -> None:
+        from .enrollments import ACME_OPERATION_KEY, Enrollment
+
+        enrollment_id, owner, _ = operation
         with EngineWrapper.get_session() as session:
-            try:
-                self.deleted = datetime.datetime.now(datetime.UTC)
-                self.revoke_reason = str(reason.value)
-                session.add(self)
+            enrollment = session.get(Enrollment, enrollment_id)
+            if enrollment is None or enrollment.person is None:
+                return
+            Person.lock_provisioning(session, enrollment.person)
+            session.refresh(enrollment)
+            if enrollment.owns_acme_operation(owner):
+                enrollment.set_acme_order_value(ACME_OPERATION_KEY, None)
                 session.commit()
-                await revoke_pem(self.certfile, reason)
-                await user_revoked(self)
-            except Exception as exc:
-                LOGGER.exception("Something went wrong, rolling back")
-                raise BackendError(str(exc)) from exc
-            return True
+
+    async def revoke(self, reason: ReasonTypes) -> bool:
+        """Revoke the certificate and soft-delete the user."""
+        reason = validate_reason(reason)
+        person_id = self.pk
+        operation = None
+        try:
+            with EngineWrapper.get_session() as session:
+                operation = self._mark_deleted(session, str(reason.value))
+            timeout = operation[2] - time.time() if operation else None
+            if timeout is not None and timeout <= 0:
+                raise TimeoutError("Identity revocation claim expired")
+            async with asyncio.timeout(timeout):
+                await revoke_pem(self.certfile, self.revoke_reason or reason)
+                await user_revoked(self, resume_keycloak=operation is not None)
+        except HTTPException:
+            raise
+        except TimeoutError as exc:
+            LOGGER.exception("User revocation timed out for %s", person_id)
+            raise BackendError(str(exc)) from exc
+        except Exception as exc:
+            if operation:
+                self._finish_revocation(operation)
+            LOGGER.exception("User revocation failed for %s", person_id)
+            raise BackendError(str(exc)) from exc
+        if operation:
+            self._finish_revocation(operation)
+        return True
 
     async def delete(self) -> bool:
-        """Revoke the cert on delete"""
+        """Revoke the cert on delete."""
         if self.certfile.exists():
             LOGGER.info("Calling self.revoke with reason=privilege_withdrawn")
             return await self.revoke(cryptography.x509.ReasonFlags.privilege_withdrawn)
         LOGGER.error("User has no certificate, this indicates someone created user without using create_with_cert")
-        return await super().delete()
+        with EngineWrapper.get_session() as session:
+            operation = self._mark_deleted(session)
+        if operation:
+            self._finish_revocation(operation)
+        return True
 
     @property
     def productapidata(self) -> UserCRUDRequest:
@@ -418,13 +502,13 @@ async def user_created(person: Person) -> None:
     await post_user_crud(person.productapidata, "created")
 
 
-async def user_revoked(person: Person) -> None:
+async def user_revoked(person: Person, *, resume_keycloak: bool = False) -> None:
     """Old user was revoked"""
     kclient = KCClient.singleton()
     # NOTE: asyncio.gather breaks things in Gino
     # https://github.com/python-gino/gino/issues/313#issuecomment-427708709
     await post_user_crud(person.productapidata, "revoked")
-    await kclient.delete_kc_user(await person.get_kcdata())
+    await kclient.delete_kc_user(await person.get_kcdata(), resume=resume_keycloak)
 
 
 async def user_promoted(person: Person) -> None:

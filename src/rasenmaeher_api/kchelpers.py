@@ -115,13 +115,25 @@ class KCClient:
         manifest = conf.kraftwerk_manifest_dict
         return f"{user.productdata.uuid}@{manifest['dns']}"
 
-    async def create_kc_user(self, user: KCUserData) -> KCUserData | None:
-        """Create a new user in KC"""
+    async def _find_provisioned_user(self, user: KCUserData, email: str) -> str | None:
+        matches = await self.kcadmin.a_get_users({"email": email, "exact": "true"})
+        if not matches:
+            return None
+        if (
+            len(matches) != 1
+            or matches[0].get("email", "").lower() != email.lower()
+            or matches[0].get("username", "").lower() != user.productdata.callsign.lower()
+        ):
+            raise ValueError("Keycloak user does not match the issued identity")
+        return str(matches[0]["id"])
+
+    async def create_kc_user(self, user: KCUserData, *, resume: bool = False) -> KCUserData | None:
+        """Create a Keycloak user or resume setup for the same identity."""
         conf = RMSettings.singleton()
         if not conf.kc_enabled:
             return None
         manifest = conf.kraftwerk_manifest_dict
-        if user.kc_id:
+        if user.kc_id and not resume:
             raise ValueError("Cannot specify KC id when creating")
         pdata = user.productdata
         user_email = self.user_kc_email(user)
@@ -147,7 +159,9 @@ class KCClient:
             ],
         }
 
-        user_id = await self.kcadmin.a_create_user(send_payload, exist_ok=False)
+        user_id = await self._find_provisioned_user(user, user_email) if resume else None
+        if user_id is None:
+            user_id = await self.kcadmin.a_create_user(send_payload, exist_ok=False)
         user.kc_id = user_id
         if pdata.callsign != "anon_admin":
             await self.user_initial_groups(user)
@@ -219,15 +233,18 @@ class KCClient:
             LOGGER.exception("Could not update KC user")
         return await self._refresh_user(user.kc_id, pdata)
 
-    async def delete_kc_user(self, user: KCUserData) -> bool:
+    async def delete_kc_user(self, user: KCUserData, *, resume: bool = False) -> bool:
         """delete user"""
         conf = RMSettings.singleton()
         if not conf.kc_enabled:
             return False
-        if not user.kc_id:
+        user_id = user.kc_id
+        if resume and not user_id:
+            user_id = await self._find_provisioned_user(user, self.user_kc_email(user))
+        if not user_id:
             LOGGER.error("No KC id defined")
             return False
-        await self.kcadmin.a_delete_user(user.kc_id)
+        await self.kcadmin.a_delete_user(user_id)
         return True
 
     async def client_access_token(self) -> dict[str, str | int]:

@@ -5,6 +5,7 @@ import enum
 import logging
 import secrets
 import string
+import time
 import uuid
 import warnings
 from collections.abc import AsyncGenerator
@@ -28,6 +29,11 @@ CODE_ALPHABET = string.ascii_uppercase + string.digits
 CODE_MAX_ATTEMPTS = 100
 ACME_CLIENT_IDENTIFIER_KEY = "rmapi_acme_client_identifier"
 ACME_ORDER_KEY = "rmapi_acme_order"
+ACME_PROVISIONING_KEY = "provisioning"
+ACME_PROVISIONING_STALE_AFTER = datetime.timedelta(minutes=5)
+ACME_OPERATION_KEY = "operation"
+ACME_OPERATION_LEASE_SECONDS = 120
+ACME_OPERATION_GRACE_SECONDS = 30
 ACME_AUTHORIZATION_LIFETIME = datetime.timedelta(hours=1)
 
 
@@ -193,6 +199,60 @@ class Enrollment(ORMBaseModel, table=True):
             return None
         return self.decided_on + ACME_AUTHORIZATION_LIFETIME
 
+    @property
+    def acme_provisioning_status(self) -> str | None:
+        """Get the operator-visible status of unresolved provisioning."""
+        order = self.extra.get(ACME_ORDER_KEY, {})
+        provisioning = order.get(ACME_PROVISIONING_KEY) if isinstance(order, dict) else None
+        status = provisioning.get("status") if isinstance(provisioning, dict) else None
+        if status == "pending":
+            claim = self._acme_operation()
+            if claim is not None:
+                return "pending" if claim["expires_at"] > time.time() else "stale"
+            if (
+                self.updated is not None
+                and datetime.datetime.now(datetime.UTC) >= self.updated + ACME_PROVISIONING_STALE_AFTER
+            ):
+                return "stale"
+        return status if isinstance(status, str) else None
+
+    def _acme_operation(self) -> dict[str, Any] | None:
+        order = self.extra.get(ACME_ORDER_KEY, {})
+        claim = order.get(ACME_OPERATION_KEY) if isinstance(order, dict) else None
+        return claim if isinstance(claim, dict) else None
+
+    def has_live_acme_operation(self) -> bool:
+        """Check whether setup or revocation is still claimed by a worker."""
+        claim = self._acme_operation()
+        return claim is not None and claim["expires_at"] > time.time()
+
+    def set_acme_order_value(self, key: str, value: Any | None) -> None:
+        """Update internal order metadata without changing its account or CSR binding."""
+        order = self.extra.get(ACME_ORDER_KEY, {})
+        if not isinstance(order, dict):
+            return
+        order = dict(order)
+        if value is None:
+            order.pop(key, None)
+        else:
+            order[key] = value
+        if order != self.extra.get(ACME_ORDER_KEY, {}):
+            self.extra = {**self.extra, ACME_ORDER_KEY: order}
+
+    def claim_acme_operation(self) -> tuple[str, float] | None:
+        """Claim this identity while its database locks are released."""
+        if self.has_live_acme_operation():
+            return None
+        owner = uuid.uuid4().hex
+        expires_at = time.time() + ACME_OPERATION_LEASE_SECONDS
+        self.set_acme_order_value(ACME_OPERATION_KEY, {"owner": owner, "expires_at": expires_at})
+        return owner, expires_at - ACME_OPERATION_GRACE_SECONDS
+
+    def owns_acme_operation(self, owner: str) -> bool:
+        """Return whether this worker can still write a checkpoint."""
+        claim = self._acme_operation()
+        return claim is not None and claim["owner"] == owner and claim["expires_at"] > time.time()
+
     @classmethod
     async def by_pk_or_callsign(cls, inval: str | uuid.UUID) -> "Enrollment":
         """Get enrollment by pk or by callsign"""
@@ -252,6 +312,8 @@ class Enrollment(ORMBaseModel, table=True):
             session.add(self)
             if self.acme_client_identifier is not None:
                 self._lock_acme(session)
+                if self.has_live_acme_operation():
+                    raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
             self.state = EnrollmentState.REJECTED
             self.decided_by = decider.pk
             self.decided_on = datetime.datetime.now(datetime.UTC)
