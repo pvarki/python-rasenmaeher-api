@@ -681,6 +681,57 @@ async def test_revocation_respects_a_live_claim(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("dbinit_sess")
+async def test_retry_pending_revocations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The periodic retry finishes unclaimed revocations and skips those another worker holds."""
+    people = []
+    for name, claim in (("pending", {}), ("claimed", {"owner": "other", "expires_at": time.time() + 60})):
+        callsign = f"revokeretry{name}{secrets.token_hex(4)}"
+        monkeypatch.setattr(people_db, "sign_csr", AsyncMock(return_value=_self_signed_pem(callsign)))
+        with EngineWrapper.get_session() as session:
+            async with Person.issue_cert(session, callsign, None, None) as issued:
+                issued.deleted = datetime.now(UTC)
+                issued.revoke_reason = "keyCompromise"
+                issued.extra = {people_db.REVOCATION_KEY: {"done": ["keycloak"], **claim}}
+                person_id = issued.pk
+                session.commit()
+        people.append(await Person.by_pk(person_id, allow_deleted=True))
+    pending, claimed = people
+    revoke = AsyncMock()
+    monkeypatch.setattr(people_db, "revoke_pem", revoke)
+    monkeypatch.setattr(people_db.KCClient, "delete_kc_user", AsyncMock(side_effect=AssertionError("done")))
+    monkeypatch.setattr(people_db, "post_to_all_products", AsyncMock(return_value={}))
+
+    finished = await people_db.retry_pending_revocations()
+    assert pending.pk in finished and claimed.pk not in finished
+    revoke.assert_any_await(pending.certfile, "keyCompromise")
+    assert all(call.args[0] != claimed.certfile for call in revoke.await_args_list)
+    assert people_db.REVOCATION_KEY not in (await Person.by_pk(pending.pk, allow_deleted=True)).extra
+    assert people_db.REVOCATION_KEY in (await Person.by_pk(claimed.pk, allow_deleted=True)).extra
+
+
+@pytest.mark.asyncio
+async def test_revocation_retry_loop_survives_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One failed sweep does not stop later ones."""
+    second_sweep = asyncio.Event()
+
+    async def sweep_once() -> list[uuid.UUID]:
+        if sweep.await_count == 1:
+            raise RuntimeError("database unavailable")
+        second_sweep.set()
+        return []
+
+    sweep = AsyncMock(side_effect=sweep_once)
+    monkeypatch.setattr(people_db, "retry_pending_revocations", sweep)
+    loop = asyncio.create_task(people_db.revocation_retry_loop(0.01))
+    try:
+        await asyncio.wait_for(second_sweep.wait(), timeout=5)
+    finally:
+        loop.cancel()
+    assert sweep.await_count == 2
+
+
+@pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize(
     "curve", [ec.SECP256R1, ec.SECP384R1, ec.SECP256K1, None], ids=["p256", "p384", "secp256k1", "rsa"]
 )
