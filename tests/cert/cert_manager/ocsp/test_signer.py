@@ -1,7 +1,7 @@
 """Test how OCSP signing material is loaded and cached.
 
 tests/test_ocsp.py injects material into the cache directly, so nothing there
-exercises the Secret fetch, the EC key check, or the rotation refresh.
+exercises the Secret fetch, the key type check, or the rotation refresh.
 """
 
 import asyncio
@@ -9,15 +9,20 @@ import base64
 import hashlib
 import logging
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 from cloudcoil.models.kubernetes.core.v1 import Secret
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
+from cryptography.x509 import ocsp
+from cryptography.x509.oid import NameOID
 
 from rasenmaeher_api.cert.cert_manager.base import CertManagerError
-from rasenmaeher_api.cert.cert_manager.ocsp import signer
+from rasenmaeher_api.cert.cert_manager.ocsp import responder, signer
+from rasenmaeher_api.cert.cert_manager.ocsp.status import CertStatusResult
 from rasenmaeher_api.rmsettings import RMSettings
 
 from .helpers import SigningCA
@@ -48,16 +53,55 @@ def test_load_material_computes_rfc6960_hashes(ocsp_ca: SigningCA) -> None:
     assert set(material.key_hashes) == {"sha1", "sha256"}
 
 
-def test_load_material_rejects_non_ec_key(ocsp_ca: SigningCA) -> None:
-    """A non-EC CA key fails loudly instead of blowing up later inside builder.sign"""
-    rsa_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    rsa_pem = rsa_key.private_bytes(
+def test_load_material_rejects_unsupported_key(ocsp_ca: SigningCA) -> None:
+    """A key that is neither EC nor RSA fails loudly instead of blowing up later inside builder.sign"""
+    pem = ed25519.Ed25519PrivateKey.generate().private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     )
-    with pytest.raises(CertManagerError, match="RSAPrivateKey"):
-        signer._load_material(ocsp_ca.cert_pem, rsa_pem)
+    with pytest.raises(CertManagerError, match="Ed25519PrivateKey"):
+        signer._load_material(ocsp_ca.cert_pem, pem)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_rsa_ca_matches_and_signs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An RSA CA loads, matches the CertID a client computes, and signs a verifiable response"""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "rsa-intermediate")])
+    now = datetime.now(UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    material = signer._load_material(
+        cert.public_bytes(serialization.Encoding.PEM),
+        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()),
+    )
+
+    # cryptography's request builder is the independent oracle for the issuer hashes;
+    # the CA stands in for a leaf, only its serial is used.
+    for name_, alg in (("sha1", hashes.SHA1()), ("sha256", hashes.SHA256())):
+        req = ocsp.OCSPRequestBuilder().add_certificate(cert, cert, alg).build()
+        assert material.name_hashes[name_] == req.issuer_name_hash
+        assert material.key_hashes[name_] == req.issuer_key_hash
+
+    monkeypatch.setattr(signer, "_CACHED", material)
+    monkeypatch.setattr(
+        responder, "lookup_status", AsyncMock(return_value=CertStatusResult(status=ocsp.OCSPCertStatus.GOOD))
+    )
+    der, meta = await responder.build_ocsp_response(req.public_bytes(serialization.Encoding.DER))
+    assert meta.success is True
+    resp = ocsp.load_der_ocsp_response(der)
+    assert resp.response_status == ocsp.OCSPResponseStatus.SUCCESSFUL
+    key.public_key().verify(resp.signature, resp.tbs_response_bytes, padding.PKCS1v15(), hashes.SHA256())
 
 
 @pytest.mark.asyncio(loop_scope="function")
