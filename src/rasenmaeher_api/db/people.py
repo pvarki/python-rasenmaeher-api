@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Optional, Self
@@ -36,6 +37,19 @@ from .errors import BackendError, CallsignReserved, Deleted, NotFound
 from .issuedcerts import log_p256_certificate
 
 LOGGER = logging.getLogger(__name__)
+REVOCATION_KEY = "revocation"
+REVOCATION_LEASE_SECONDS = 120
+REVOCATION_GRACE_SECONDS = 30
+
+
+@dataclass
+class RevocationClaim:
+    """A worker's claim on finishing a user's revocation, and the steps already done."""
+
+    owner: str | None
+    deadline: float | None
+    done: list[str]
+    acme_operation: tuple[uuid.UUID, str, float] | None = None
 
 
 class Person(ORMBaseModel, table=True):
@@ -218,23 +232,39 @@ class Person(ORMBaseModel, table=True):
         if not locked:
             raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
 
-    def _mark_deleted(self, session: Session, reason: str | None = None) -> tuple[uuid.UUID, str, float] | None:
+    def _mark_deleted(self, session: Session, reason: str | None = None, *, track: bool = True) -> RevocationClaim:
+        """Soft-delete the user and claim the revocation steps that remain."""
         from .enrollments import ACME_ORDER_KEY, ACME_PROVISIONING_KEY, Enrollment
 
         self.lock_provisioning(session, self.pk)
         session.add(self)
         session.refresh(self)
         enrollment = session.exec(select(Enrollment).where(Enrollment.person == self.pk)).first()
-        operation = None
+        claim = RevocationClaim(owner=None, deadline=None, done=[])
         cancelled_provisioning = False
         if enrollment is not None and enrollment.acme_client_identifier is not None:
-            claim = enrollment.claim_acme_operation()
-            if claim is None:
+            acme_claim = enrollment.claim_acme_operation()
+            if acme_claim is None:
                 raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
-            operation = (enrollment.pk, *claim)
+            claim.acme_operation = (enrollment.pk, *acme_claim)
+            claim.deadline = acme_claim[1]
             order = enrollment.extra.get(ACME_ORDER_KEY)
             cancelled_provisioning = isinstance(order, dict) and ACME_PROVISIONING_KEY in order
             enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, None)
+        if track:
+            # Steps finished by an earlier attempt are kept, so a retry resumes where it failed.
+            marker = (self.extra or {}).get(REVOCATION_KEY)
+            marker = marker if isinstance(marker, dict) else {}
+            if marker.get("expires_at", 0) > time.time():
+                raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
+            claim.owner = uuid.uuid4().hex
+            expires_at = time.time() + REVOCATION_LEASE_SECONDS
+            claim.deadline = min(claim.deadline or expires_at, expires_at - REVOCATION_GRACE_SECONDS)
+            claim.done = [str(step) for step in marker.get("done", [])]
+            self.extra = {
+                **(self.extra or {}),
+                REVOCATION_KEY: {"done": claim.done, "owner": claim.owner, "expires_at": expires_at},
+            }
         if self.deleted is None:
             self.deleted = datetime.datetime.now(datetime.UTC)
             self.revoke_reason = reason
@@ -243,10 +273,35 @@ class Person(ORMBaseModel, table=True):
         else:
             session.commit()
         session.refresh(self)
-        return operation
+        return claim
+
+    def _save_revocation(self, claim: RevocationClaim, *, finished: bool = False, release: bool = False) -> None:
+        """Persist finished steps while this worker still holds the revocation claim."""
+        with EngineWrapper.get_session() as session:
+            person = session.get(Person, self.pk, with_for_update=True)
+            marker = person.extra.get(REVOCATION_KEY) if person is not None else None
+            if (
+                person is None
+                or not isinstance(marker, dict)
+                or marker.get("owner") != claim.owner
+                or marker.get("expires_at", 0) <= time.time()
+            ):
+                raise BackendError("Revocation claim expired")
+            extra = {key: value for key, value in person.extra.items() if key != REVOCATION_KEY}
+            if not finished:
+                progress: dict[str, Any] = {"done": list(claim.done)}
+                if not release:
+                    progress.update(owner=marker["owner"], expires_at=marker["expires_at"])
+                extra[REVOCATION_KEY] = progress
+            person.extra = extra
+            session.commit()
+
+    def _checkpoint_revocation(self, claim: RevocationClaim, *steps: str) -> None:
+        self._save_revocation(RevocationClaim(claim.owner, claim.deadline, [*claim.done, *steps]))
+        claim.done.extend(steps)
 
     @staticmethod
-    def _finish_revocation(operation: tuple[uuid.UUID, str, float]) -> None:
+    def _release_acme_operation(operation: tuple[uuid.UUID, str, float]) -> None:
         from .enrollments import ACME_OPERATION_KEY, Enrollment
 
         enrollment_id, owner, _ = operation
@@ -260,32 +315,92 @@ class Person(ORMBaseModel, table=True):
                 enrollment.set_acme_order_value(ACME_OPERATION_KEY, None)
                 session.commit()
 
+    def _finish_revocation(self, claim: RevocationClaim, *, finished: bool) -> None:
+        """Release the claims, and drop the revocation marker once every step is done."""
+        try:
+            if claim.owner is not None:
+                self._save_revocation(claim, finished=finished, release=True)
+        finally:
+            if claim.acme_operation is not None:
+                self._release_acme_operation(claim.acme_operation)
+
+    async def _revocation_steps(self, claim: RevocationClaim, reason: cryptography.x509.ReasonFlags) -> bool:
+        """Revoke the certificate and remove the identity from Keycloak and the products.
+
+        Each step is attempted even when another fails, so one unavailable service does not keep the rest open.
+        Certificate and Keycloak failures raise, because the identity can still authenticate. Undelivered product
+        notifications only return False and stay recorded for a later retry.
+        """
+        failed: list[str] = []
+        if "ca" not in claim.done:
+            try:
+                await revoke_pem(self.certfile, self.revoke_reason or reason)
+            except Exception:
+                LOGGER.exception("Certificate revocation failed for %s", self.pk)
+                failed.append("ca")
+            else:
+                self._checkpoint_revocation(claim, "ca")
+        if "keycloak" not in claim.done:
+            try:
+                await KCClient.singleton().delete_kc_user(await self.get_kcdata(), resume=True)
+            except Exception:
+                LOGGER.exception("Keycloak user deletion failed for %s", self.pk)
+                failed.append("keycloak")
+            else:
+                self._checkpoint_revocation(claim, "keycloak")
+        results = await post_to_all_products(
+            "api/v1/users/revoked",
+            self.productapidata.model_dump(),
+            OperationResultResponse,
+            exclude={step.removeprefix("product:") for step in claim.done if step.startswith("product:")},
+        )
+        if results is None:
+            LOGGER.warning("Products manifest unavailable, revocation of %s was not sent to products", self.pk)
+            results = {}
+        succeeded = [
+            name
+            for name, response in results.items()
+            if isinstance(response, OperationResultResponse) and response.success
+        ]
+        if succeeded:
+            self._checkpoint_revocation(claim, *(f"product:{name}" for name in succeeded))
+        if failed:
+            raise BackendError(f"Revocation steps failed: {', '.join(failed)}")
+        if undelivered := sorted(set(results) - set(succeeded)):
+            LOGGER.warning("Revocation of %s not yet delivered to products: %s", self.pk, ", ".join(undelivered))
+            return False
+        return True
+
     async def revoke(self, reason: ReasonTypes) -> bool:
-        """Revoke the certificate and soft-delete the user."""
+        """Revoke the certificate and soft-delete the user, resuming any unfinished earlier attempt."""
         reason = validate_reason(reason)
         person_id = self.pk
-        operation = None
         try:
             with EngineWrapper.get_session() as session:
-                operation = self._mark_deleted(session, str(reason.value))
-            timeout = operation[2] - time.time() if operation else None
+                claim = self._mark_deleted(session, str(reason.value))
+        except HTTPException:
+            raise
+        except Exception as exc:
+            LOGGER.exception("Could not mark %s revoked", person_id)
+            raise BackendError(str(exc)) from exc
+        try:
+            timeout = claim.deadline - time.time() if claim.deadline is not None else None
             if timeout is not None and timeout <= 0:
                 raise TimeoutError("Identity revocation claim expired")
             async with asyncio.timeout(timeout):
-                await revoke_pem(self.certfile, self.revoke_reason or reason)
-                await user_revoked(self, resume_keycloak=operation is not None)
-        except HTTPException:
-            raise
+                complete = await self._revocation_steps(claim, reason)
         except TimeoutError as exc:
+            # A timed-out remote call may still finish, so the claims are left to expire.
             LOGGER.exception("User revocation timed out for %s", person_id)
             raise BackendError(str(exc)) from exc
         except Exception as exc:
-            if operation:
-                self._finish_revocation(operation)
             LOGGER.exception("User revocation failed for %s", person_id)
+            try:
+                self._finish_revocation(claim, finished=False)
+            except Exception:
+                LOGGER.exception("Could not save revocation progress for %s", person_id)
             raise BackendError(str(exc)) from exc
-        if operation:
-            self._finish_revocation(operation)
+        self._finish_revocation(claim, finished=complete)
         return True
 
     async def delete(self) -> bool:
@@ -295,9 +410,8 @@ class Person(ORMBaseModel, table=True):
             return await self.revoke(cryptography.x509.ReasonFlags.privilege_withdrawn)
         LOGGER.error("User has no certificate, this indicates someone created user without using create_with_cert")
         with EngineWrapper.get_session() as session:
-            operation = self._mark_deleted(session)
-        if operation:
-            self._finish_revocation(operation)
+            claim = self._mark_deleted(session, track=False)
+        self._finish_revocation(claim, finished=True)
         return True
 
     @property
@@ -508,15 +622,6 @@ async def post_user_crud(userinfo: UserCRUDRequest, endpoint_suffix: str) -> Non
 async def user_created(person: Person) -> None:
     """New user was created"""
     await post_user_crud(person.productapidata, "created")
-
-
-async def user_revoked(person: Person, *, resume_keycloak: bool = False) -> None:
-    """Old user was revoked"""
-    kclient = KCClient.singleton()
-    # NOTE: asyncio.gather breaks things in Gino
-    # https://github.com/python-gino/gino/issues/313#issuecomment-427708709
-    await post_user_crud(person.productapidata, "revoked")
-    await kclient.delete_kc_user(await person.get_kcdata(), resume=resume_keycloak)
 
 
 async def user_promoted(person: Person) -> None:

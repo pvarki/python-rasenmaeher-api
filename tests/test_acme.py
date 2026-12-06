@@ -613,25 +613,31 @@ async def test_apple_acme_issuance(
             session.commit()
         revoke = AsyncMock(side_effect=[CertError("CA temporarily unavailable"), None])
 
-        async def verify_revoke_callback(_person: Person, *, resume_keycloak: bool) -> None:
-            assert resume_keycloak
+        async def verify_keycloak_delete(_user: Any, *, resume: bool) -> bool:
+            assert resume
             state = read_with_locks()
             assert ACME_OPERATION_KEY in state
             assert ACME_PROVISIONING_KEY not in state
+            return True
 
-        notify_revoked = AsyncMock(side_effect=verify_revoke_callback)
+        delete_kc_user = AsyncMock(side_effect=verify_keycloak_delete)
         monkeypatch.setattr(people_db, "revoke_pem", revoke)
-        monkeypatch.setattr(people_db, "user_revoked", notify_revoked)
+        monkeypatch.setattr(people_db.KCClient, "delete_kc_user", delete_kc_user)
+        notify_products = AsyncMock(side_effect=[{"fake": OperationResultResponse(success=True)}, {}])
+        monkeypatch.setattr(people_db, "post_to_all_products", notify_products)
         response = await admin.delete(f"/api/v1/people/{callsign}")
         response.raise_for_status()
         assert response.json()["success"] is False
-        notify_revoked.assert_not_awaited()
+        # The CA failure does not keep the Keycloak account open.
+        delete_kc_user.assert_awaited_once()
         assert ACME_PROVISIONING_KEY not in acme.order_data(await Enrollment.by_callsign(callsign))
         assert (await admin.post(retry_url)).status_code == 404
         assert (await apple.send(finalized.json()["certificate"])).status_code == 403
         assert await person.revoke(x509.ReasonFlags.privilege_withdrawn)
         assert revoke.await_count == 2
-        notify_revoked.assert_awaited_once()
+        delete_kc_user.assert_awaited_once()
+        assert notify_products.await_args_list[-1].kwargs["exclude"] == {"fake"}
+        assert people_db.REVOCATION_KEY not in (await Person.by_pk(person.pk, allow_deleted=True)).extra
 
         audits = [vars(entry) for entry in caplog.records if vars(entry).get("enrollment_id") == str(issued_id)]
         for action, state, outcome, count in (

@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import secrets
+import time
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
@@ -17,10 +18,13 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from flaky import flaky  # type: ignore[import-untyped]
 from libadvian.binpackers import uuid_to_b64
+from libpvarki.schemas.generic import OperationResultResponse
 from multikeyjwt import Verifier
 from sqlalchemy import inspect
+from starlette.exceptions import HTTPException
 
 from rasenmaeher_api.cert.backend import get_crl
+from rasenmaeher_api.cert.errors import CertError
 from rasenmaeher_api.db import (
     DBConfig,
     EngineWrapper,
@@ -614,6 +618,66 @@ async def test_issued_certificate_cleanup_checks_commit_outcome(outcome: str, mo
     else:
         with pytest.raises(NotFound):
             await Person.by_callsign(callsign)
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("dbinit_sess")
+async def test_revocation_resumes_unfinished_steps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed revocation records finished steps, and a retry runs only the rest."""
+    callsign = f"revokeresume{secrets.token_hex(4)}"
+    monkeypatch.setattr(people_db, "sign_csr", AsyncMock(return_value=_self_signed_pem(callsign)))
+    with EngineWrapper.get_session() as session:
+        async with Person.issue_cert(session, callsign, None, None) as issued:
+            person_id = issued.pk
+            session.commit()
+    person = await Person.by_pk(person_id)
+    ok, refused = OperationResultResponse(success=True), OperationResultResponse(success=False)
+    revoke = AsyncMock(side_effect=[CertError("CA temporarily unavailable"), None])
+    delete_kc_user = AsyncMock(return_value=True)
+    products = AsyncMock(
+        side_effect=[{"fake": ok, "other": refused}, {"other": refused}, {"other": refused}, {"other": ok}]
+    )
+    monkeypatch.setattr(people_db, "revoke_pem", revoke)
+    monkeypatch.setattr(people_db.KCClient, "delete_kc_user", delete_kc_user)
+    monkeypatch.setattr(people_db, "post_to_all_products", products)
+
+    with pytest.raises(BackendError, match="Revocation steps failed: ca"):
+        await person.revoke("key_compromise")
+    # An undelivered product notification does not fail the revocation, but stays recorded for a retry.
+    for _ in range(2):
+        assert await person.revoke("key_compromise")
+        marker = (await Person.by_pk(person.pk, allow_deleted=True)).extra[people_db.REVOCATION_KEY]
+        assert sorted(marker["done"]) == ["ca", "keycloak", "product:fake"]
+        assert "owner" not in marker
+
+    assert await person.revoke("key_compromise")
+    revoked = await Person.by_pk(person.pk, allow_deleted=True)
+    assert people_db.REVOCATION_KEY not in revoked.extra
+    assert revoked.deleted is not None and revoked.revoke_reason == "keyCompromise"
+    assert revoke.await_count == 2
+    delete_kc_user.assert_awaited_once()
+    assert [call.kwargs["exclude"] for call in products.await_args_list] == [set(), {"fake"}, {"fake"}, {"fake"}]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("dbinit_sess")
+async def test_revocation_respects_a_live_claim(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only one worker at a time can run a user's revocation steps."""
+    callsign = f"revokeclaim{secrets.token_hex(4)}"
+    monkeypatch.setattr(people_db, "sign_csr", AsyncMock(return_value=_self_signed_pem(callsign)))
+    with EngineWrapper.get_session() as session:
+        async with Person.issue_cert(session, callsign, None, None) as issued:
+            issued.extra = {people_db.REVOCATION_KEY: {"done": [], "owner": "other", "expires_at": time.time() + 60}}
+            person_id = issued.pk
+            session.commit()
+    person = await Person.by_pk(person_id)
+    revoke = AsyncMock()
+    monkeypatch.setattr(people_db, "revoke_pem", revoke)
+    with pytest.raises(HTTPException) as excinfo:
+        await person.revoke("key_compromise")
+    assert excinfo.value.status_code == 409
+    revoke.assert_not_awaited()
+    assert (await Person.by_pk(person.pk)).deleted is None
 
 
 @pytest.mark.asyncio(loop_scope="session")
