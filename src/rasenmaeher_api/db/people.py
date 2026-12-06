@@ -624,6 +624,38 @@ async def user_created(person: Person) -> None:
     await post_user_crud(person.productapidata, "created")
 
 
+async def retry_pending_revocations() -> list[uuid.UUID]:
+    """Resume revocations that an earlier attempt left unfinished, return the identities now fully revoked."""
+    with EngineWrapper.get_session() as session:
+        pending = list(
+            session.exec(
+                select(Person).where(col(Person.deleted).is_not(None), col(Person.extra).op("?")(REVOCATION_KEY))
+            )
+        )
+    finished: list[uuid.UUID] = []
+    for person in pending:
+        try:
+            await person.revoke(person.revoke_reason or cryptography.x509.ReasonFlags.unspecified)
+        except HTTPException:
+            LOGGER.debug("Revocation of %s is claimed by another worker", person.pk)
+        except BackendError:
+            LOGGER.warning("Revocation of %s (%s) is still unfinished", person.callsign, person.pk)
+        else:
+            LOGGER.info("Finished pending revocation of %s (%s)", person.callsign, person.pk)
+            finished.append(person.pk)
+    return finished
+
+
+async def revocation_retry_loop(interval: float) -> None:
+    """Periodically finish revocations, because no operator view can retry them."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await retry_pending_revocations()
+        except Exception:
+            LOGGER.exception("Could not retry pending revocations")
+
+
 async def user_promoted(person: Person) -> None:
     """Old user was promoted to admin (granted role 'admin')"""
     kclient = KCClient.singleton()

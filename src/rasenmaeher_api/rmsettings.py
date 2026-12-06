@@ -75,6 +75,8 @@ class RMSettings(BaseSettings):
     kraftwerk_manifest_bool: bool = False
     kraftwerk_manifest_dict: dict[Any, Any] = {}
     integration_api_timeout: float = 3.0
+    # Seconds between attempts to finish revocations that failed or were interrupted
+    revocation_retry_interval: float = 300.0
 
     # Api access management
     api_client_cert_header: str = "X-ClientCert-DN"

@@ -1,6 +1,7 @@
 """Main API entrypoint"""
 
 import asyncio
+import contextlib
 import datetime
 import logging
 from collections.abc import AsyncGenerator
@@ -16,6 +17,7 @@ from libpvarki.logging import add_trace_and_audit, init_logging
 from .. import __version__
 from ..db.config import DBConfig
 from ..db.middleware import DBConnectionMiddleware, DBWrapper
+from ..db.people import revocation_retry_loop
 from ..jwtinit import jwt_init
 from ..mtlsinit import mtls_init
 from ..rmsettings import RMSettings
@@ -36,12 +38,18 @@ async def app_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await jwt_init()
     await mtls_init()
     reporter = asyncio.get_running_loop().create_task(report_to_kraftwerk())
+    revocation_retrier = asyncio.get_running_loop().create_task(
+        revocation_retry_loop(RMSettings.singleton().revocation_retry_interval)
+    )
     # App runs
     LOGGER.debug("Yield")
     yield
     # Cleanup
     LOGGER.debug("Cleanup")
     await reporter  # Just to avoid warning about task that was not awaited
+    revocation_retrier.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await revocation_retrier
     await TaskMaster.singleton().stop_lingering_tasks()  # Make sure teasks get finished
     await dbwrapper.app_shutdown_event()
 
