@@ -4,6 +4,8 @@ import datetime
 import logging
 import plistlib
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from cryptography.x509.oid import ExtendedKeyUsageOID
@@ -51,6 +53,25 @@ ENROLLMENT_ROUTER = APIRouter(dependencies=[Depends(MTLSorJWT(auto_error=True))]
 NO_JWT_ENROLLMENT_ROUTER = APIRouter()
 
 
+@contextmanager
+def _audit_enrollment_failure(request: Request, action: str, target: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as exc:
+        LOGGER.audit(  # type: ignore[attr-defined]
+            "Enrollment request failed",
+            extra=build_audit_extra(
+                action=action,
+                outcome="failure",
+                actor=request.state.mtls_or_jwt.userid,
+                target=target,
+                request=request,
+                http_status=getattr(exc, "status_code", 500),
+            ),
+        )
+        raise
+
+
 @ENROLLMENT_ROUTER.get(
     "/pools",
     response_model=EnrollmentPoolListOut,
@@ -88,7 +109,8 @@ async def post_generate_verification_code(
     """
     callsign = request.state.mtls_or_jwt.userid
 
-    _verification_code = await Enrollment.reset_approvecode4callsign(callsign=callsign)
+    with _audit_enrollment_failure(request, "verification_code_generate", callsign):
+        _verification_code = await Enrollment.reset_approvecode4callsign(callsign=callsign)
 
     LOGGER.audit(  # type: ignore[attr-defined]
         "Verification code generated",
@@ -303,7 +325,10 @@ async def request_enrollment_init(
 
     # TODO ADD POOL NAME CHECK
 
-    new_enrollment = await Enrollment.create_for_callsign(callsign=callsign, pool=None, extra={}, csr=request_in.csr)
+    with _audit_enrollment_failure(request, "enrollment_init", callsign):
+        new_enrollment = await Enrollment.create_for_callsign(
+            callsign=callsign, pool=None, extra={}, csr=request_in.csr
+        )
     # Create JWT token for user
     claims = {"sub": callsign}
     new_jwt = issue_enrollment_jwt(response, claims)
@@ -313,6 +338,7 @@ async def request_enrollment_init(
         extra=build_audit_extra(
             action="enrollment_init",
             outcome="success",
+            actor=request.state.mtls_or_jwt.userid,
             target=callsign,
             request=request,
         ),
@@ -459,6 +485,7 @@ async def request_enrollment_lock(
             extra=build_audit_extra(
                 action="enrollment_lock",
                 outcome="failure",
+                actor=actor,
                 target=target_callsign,
                 request=request,
                 error_code="NOT_FOUND",
@@ -466,13 +493,15 @@ async def request_enrollment_lock(
         )
         raise HTTPException(status_code=404, detail="Enrollment not found") from exc
 
-    await _usr_enrollment.reject(decider=_admin_person)
+    with _audit_enrollment_failure(request, "enrollment_lock", target_callsign):
+        await _usr_enrollment.reject(decider=_admin_person)
 
     LOGGER.audit(  # type: ignore[attr-defined]
         "Enrollment locked/rejected",
         extra=build_audit_extra(
             action="enrollment_lock",
             outcome="success",
+            actor=actor,
             target=target_callsign,
             request=request,
         ),
@@ -505,6 +534,7 @@ async def post_enrollment_accept(
             extra=build_audit_extra(
                 action="enrollment_approve",
                 outcome="failure",
+                actor=actor,
                 target=target_callsign,
                 request=request,
                 error_code="NOT_FOUND",
@@ -518,6 +548,7 @@ async def post_enrollment_accept(
             extra=build_audit_extra(
                 action="enrollment_approve",
                 outcome="failure",
+                actor=actor,
                 target=target_callsign,
                 request=request,
                 error_code="INVALID_APPROVECODE",
@@ -525,17 +556,19 @@ async def post_enrollment_accept(
         )
         raise HTTPException(status_code=403, detail="Invalid approval code for this enrollment")
 
-    if pending_enrollment.acme_client_identifier is not None:
-        if not await pending_enrollment.approve_for_acme(approver=admin_user, approvecode=request_in.approvecode):
-            raise HTTPException(status_code=409, detail="ACME enrollment is neither pending nor expired")
-    else:
-        await pending_enrollment.approve(approver=admin_user)
+    with _audit_enrollment_failure(request, "enrollment_approve", target_callsign):
+        if pending_enrollment.acme_client_identifier is not None:
+            if not await pending_enrollment.approve_for_acme(approver=admin_user, approvecode=request_in.approvecode):
+                raise HTTPException(status_code=409, detail="ACME enrollment is neither pending nor expired")
+        else:
+            await pending_enrollment.approve(approver=admin_user)
 
     LOGGER.audit(  # type: ignore[attr-defined]
         "Enrollment approved",
         extra=build_audit_extra(
             action="enrollment_approve",
             outcome="success",
+            actor=actor,
             target=target_callsign,
             request=request,
         ),
@@ -553,20 +586,22 @@ async def retry_acme_provisioning(request: Request, callsign: str) -> OperationR
     """Retry incomplete provisioning for an issued ACME enrollment."""
     if request.state.person is None:
         raise HTTPException(status_code=403, detail="An administrator account is required")
-    try:
-        enrollment = await Enrollment.by_callsign(callsign)
-        success = await acme.retry_provisioning(enrollment.pk)
-    except NotFound as exc:
-        raise HTTPException(status_code=404, detail="No active issued ACME enrollment found") from exc
-    except BackendError as exc:
-        raise HTTPException(status_code=503, detail="ACME provisioning remains incomplete") from exc
-    except ACMEError as exc:
-        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+    with _audit_enrollment_failure(request, "acme_provisioning_retry", callsign):
+        try:
+            enrollment = await Enrollment.by_callsign(callsign)
+            success = await acme.retry_provisioning(enrollment.pk)
+        except NotFound as exc:
+            raise HTTPException(status_code=404, detail="No active issued ACME enrollment found") from exc
+        except BackendError as exc:
+            raise HTTPException(status_code=503, detail="ACME provisioning remains incomplete") from exc
+        except ACMEError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
     LOGGER.audit(  # type: ignore[attr-defined]
         "ACME provisioning retry",
         extra=build_audit_extra(
             action="acme_provisioning_retry",
             outcome="success" if success else "failure",
+            actor=request.state.mtls_or_jwt.userid,
             target=enrollment.callsign,
             request=request,
         ),

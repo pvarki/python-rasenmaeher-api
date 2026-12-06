@@ -1,22 +1,47 @@
 """The public ACME endpoints used by the Apple configuration profile."""
 
+import logging
 import re
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
-from ....cert.acme import ACMEError, decode_b64url
+from ....cert.acme import ACMEError, acme_account_actor, decode_b64url
 from ....db import acme
 from ....db.enrollments import ACME_AUTHORIZATION_LIFETIME, Enrollment
 from ....db.errors import NotFound
 from ....db.people import Person
+from ..utils.auditcontext import build_audit_extra
 from .protocol import ACMERoute, SignedRequest, acme_url, new_account_request, signed_request
 
+LOGGER = logging.getLogger(__name__)
 router = APIRouter(route_class=ACMERoute)
 Registration = Annotated[SignedRequest, Depends(new_account_request)]
 Authenticated = Annotated[SignedRequest, Depends(signed_request)]
+
+
+@contextmanager
+def _audit_refusal(
+    request: Request, action: str, message: SignedRequest, order_id: uuid.UUID | None = None
+) -> Iterator[None]:
+    try:
+        yield
+    except ACMEError as exc:
+        extra = build_audit_extra(
+            action=action,
+            outcome="failure",
+            actor=acme_account_actor(message.account),
+            request=request,
+            error_code=exc.code,
+        )
+        if order_id is not None:
+            extra["enrollment_id"] = str(order_id)
+        LOGGER.audit("ACME enrollment request refused", extra=extra)  # type: ignore[attr-defined]
+        raise
 
 
 def _account_response(account: str, status: int = 200) -> JSONResponse:
@@ -99,19 +124,20 @@ async def account_orders(account: str, message: Authenticated) -> dict[str, list
 
 
 @router.post("/new-order")
-async def new_order(message: Authenticated) -> JSONResponse:
+async def new_order(message: Authenticated, request: Request) -> JSONResponse:
     """Bind the profile's permanent identifier to an approved enrollment and account."""
-    payload = message.json()
-    identifiers = payload.get("identifiers")
-    if not isinstance(identifiers, list) or len(identifiers) != 1 or not isinstance(identifiers[0], dict):
-        raise ACMEError("malformed", "Expected one device identifier")
-    item = identifiers[0]
-    if item.get("type") != "permanent-identifier":
-        raise ACMEError("unsupportedIdentifier", "Use a permanent-identifier from the enrollment profile")
-    identifier = item.get("value")
-    if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", identifier):
-        raise ACMEError("rejectedIdentifier", "Identifier does not belong to an approved enrollment")
-    return _order_response(acme.new_order(identifier, message.account), 201)
+    with _audit_refusal(request, "acme_new_order", message):
+        payload = message.json()
+        identifiers = payload.get("identifiers")
+        if not isinstance(identifiers, list) or len(identifiers) != 1 or not isinstance(identifiers[0], dict):
+            raise ACMEError("malformed", "Expected one device identifier")
+        item = identifiers[0]
+        if item.get("type") != "permanent-identifier":
+            raise ACMEError("unsupportedIdentifier", "Use a permanent-identifier from the enrollment profile")
+        identifier = item.get("value")
+        if not isinstance(identifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", identifier):
+            raise ACMEError("rejectedIdentifier", "Identifier does not belong to an approved enrollment")
+        return _order_response(acme.new_order(identifier, message.account), 201)
 
 
 @router.post("/order/{order_id}")
@@ -134,21 +160,23 @@ async def authorization(order_id: uuid.UUID, message: Authenticated) -> dict[str
 
 
 @router.post("/challenge/{order_id}")
-async def challenge(order_id: uuid.UUID, message: Authenticated) -> dict[str, Any]:
+async def challenge(order_id: uuid.UUID, message: Authenticated, request: Request) -> dict[str, Any]:
     """Accept the device challenge under the order's attestation policy."""
     if not message.payload:
         return _challenge(acme.get_order(order_id, message.account))
-    return _challenge(acme.accept_challenge(order_id, message.account, message.json()))
+    with _audit_refusal(request, "acme_challenge", message, order_id):
+        return _challenge(acme.accept_challenge(order_id, message.account, message.json()))
 
 
 @router.post("/order/{order_id}/finalize")
-async def finalize(order_id: uuid.UUID, message: Authenticated) -> JSONResponse:
+async def finalize(order_id: uuid.UUID, message: Authenticated, request: Request) -> JSONResponse:
     """Validate the CSR and issue the client certificate through RMAPI's signer."""
-    try:
-        csr = decode_b64url(message.json()["csr"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ACMEError("badCSR", "Expected a base64url-encoded DER CSR") from exc
-    return _order_response(await acme.finalize_order(order_id, message.account, csr))
+    with _audit_refusal(request, "acme_finalize", message, order_id):
+        try:
+            csr = decode_b64url(message.json()["csr"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ACMEError("badCSR", "Expected a base64url-encoded DER CSR") from exc
+        return _order_response(await acme.finalize_order(order_id, message.account, csr))
 
 
 @router.post("/certificate/{order_id}")

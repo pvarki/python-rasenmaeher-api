@@ -31,18 +31,60 @@ from tests.cert.helpers import CsrFactory, invalidate_signature
 LOGGER = logging.getLogger(__name__)
 
 
+def assert_enrollment_audits(
+    caplog: pytest.LogCaptureFixture,
+    enrollment: Enrollment,
+    expected: dict[str, tuple[str, str | None]],
+    *sensitive: str,
+) -> None:
+    """Check committed audit events, including their order and safe fields."""
+    events = [
+        vars(record)
+        for record in caplog.records
+        if vars(record).get("enrollment_id") == str(enrollment.pk) and vars(record).get("event.action") in expected
+    ]
+    assert [event["event.action"] for event in events] == list(expected)
+    for event in events:
+        state, actor = expected[event["event.action"]]
+        assert event["destination.user.name"] == enrollment.callsign
+        assert event["event.outcome"] == "success"
+        assert event["enrollment_state"] == state
+        if actor is not None:
+            assert event["user.name"] == actor
+    assert not any(secret in repr(events) for secret in sensitive)
+
+
+def test_enrollment_commit_failure_has_no_transition_audit(caplog: pytest.LogCaptureFixture) -> None:
+    """A rolled-back decision must never appear as an approved enrollment in the audit trail."""
+    enrollment = Enrollment(callsign="audit-test", approvecode="unused", state=EnrollmentState.APPROVED)
+    session = Mock()
+    session.commit.side_effect = RuntimeError("commit failed")
+    with caplog.at_level(logging.INFO), pytest.raises(RuntimeError, match="commit failed"):
+        enrollment.commit_with_audit(session, "enrollment_approved")
+    assert all(vars(record).get("enrollment_id") != str(enrollment.pk) for record in caplog.records)
+
+
 # GENERATE VERIFICATEION CODE
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.parametrize("tilauspalvelu_jwt_admin_client", [{"test": "value", "xclientcert": False}], indirect=True)
-async def test_enroll_verif_code(tilauspalvelu_jwt_admin_client: TestClient) -> None:
+async def test_enroll_verif_code(
+    tilauspalvelu_jwt_admin_client: TestClient,
+    test_user_secrets: tuple[list[str], list[str]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """
     Test - verification code should succeed
     """
-    resp = await tilauspalvelu_jwt_admin_client.post("/api/v1/enrollment/generate-verification-code")
+    with caplog.at_level("AUDIT"):
+        resp = await tilauspalvelu_jwt_admin_client.post("/api/v1/enrollment/generate-verification-code")
     resp_dict: dict[Any, Any] = resp.json()
     LOGGER.debug(resp_dict)
 
     assert resp.status_code == 200
+    enrollment = await Enrollment.by_callsign(test_user_secrets[0][0])
+    assert_enrollment_audits(
+        caplog, enrollment, {"enrollment_code_reset": ("approved", None)}, resp_dict["verification_code"]
+    )
 
 
 # GENERATE VERIFICATEION CODE - NO JWT - FAIL
@@ -558,11 +600,15 @@ async def test_invite_code(tilauspalvelu_jwt_admin_client: TestClient) -> None:
 # ENROLL WITH INVITE CODE
 @pytest.mark.asyncio(loop_scope="session")
 async def test_enroll_with_invite_code(
-    tilauspalvelu_jwt_admin_client: TestClient, unauth_client_session: TestClient
+    tilauspalvelu_jwt_admin_client: TestClient,
+    unauth_client_session: TestClient,
+    test_user_secrets: tuple[list[str], list[str]],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     Test - enroll with invite code
     """
+    caplog.set_level("AUDIT")
     resp = await tilauspalvelu_jwt_admin_client.post("/api/v1/enrollment/invitecode/create")
     resp_dict: dict[Any, Any] = resp.json()
     LOGGER.debug(resp_dict)
@@ -660,6 +706,15 @@ async def test_enroll_with_invite_code(
     resp.raise_for_status()
 
     del unauth_client_session.headers["Authorization"]
+    enrollment = await Enrollment.by_callsign(enrollenrique)
+    assert_enrollment_audits(
+        caplog,
+        enrollment,
+        {"enrollment_created": ("pending", None), "enrollment_approved": ("approved", test_user_secrets[0][0])},
+        _inv_code,
+        enrique_ac,
+        enrique_jwt,
+    )
 
 
 @pytest.mark.asyncio(loop_scope="session")
@@ -670,8 +725,11 @@ async def test_acme_invite_enrollment(
     tilauspalvelu_jwt_user_client: TestClient,
     unauth_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    test_user_secrets: tuple[list[str], list[str]],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Approve a device enrollment, then verify only an admin can renew its expired approval."""
+    caplog.set_level("AUDIT")
     admin = tilauspalvelu_jwt_admin_client
     invite = await admin.post("/api/v1/enrollment/invitecode/create")
     invite.raise_for_status()
@@ -760,6 +818,21 @@ async def test_acme_invite_enrollment(
     locked.raise_for_status()
     assert (await admin.post(accept_url, json=accept_request)).status_code == 409
     assert (await unauth_client.get(profile_url, headers=auth_header)).status_code == 409
+    actor = test_user_secrets[0][0]
+    assert_enrollment_audits(
+        caplog,
+        await Enrollment.by_callsign(callsign),
+        {
+            "enrollment_created": ("pending", None),
+            "enrollment_acme_approved": ("awaiting_acme", actor),
+            "enrollment_acme_reapproved": ("awaiting_acme", actor),
+            "enrollment_rejected": ("rejected", actor),
+        },
+        enrollment_request["invite_code"],
+        accept_request["approvecode"],
+        enrollment.json()["jwt"],
+        payload["ClientIdentifier"],
+    )
 
 
 # ENROLL WITH CSR (and invite-code

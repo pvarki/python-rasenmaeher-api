@@ -18,7 +18,7 @@ from sqlalchemy.exc import OperationalError
 from sqlmodel import Session, col, delete, select, update
 from sqlmodel.sql.expression import SelectOfScalar
 
-from ..cert.acme import ACMEError, b64url, validate_device_csr
+from ..cert.acme import ACMEError, acme_account_actor, b64url, validate_device_csr
 from ..cert.attestation import verify_attestation
 from ..kchelpers import KCClient, KCUserData
 from ..productapihelpers import post_to_all_products
@@ -186,7 +186,7 @@ def new_order(identifier: str, account: str) -> Enrollment:
             },
         }
         session.add(enrollment)
-        session.commit()
+        enrollment.commit_with_audit(session, "acme_order_bound", actor=acme_account_actor(account))
         session.refresh(enrollment)
         return enrollment
 
@@ -212,6 +212,7 @@ def accept_challenge(order_id: uuid.UUID, account: str, payload: dict[str, Any])
     with EngineWrapper.get_session() as session:
         enrollment = _check_order(_locked(session, select(Enrollment).where(Enrollment.pk == order_id)), account)
         data = order_data(enrollment)
+        action = "acme_challenge_accepted"
         if requires_attestation(enrollment):
             evidence = payload.get("attObj")
             if not isinstance(evidence, str) or not evidence:
@@ -220,11 +221,12 @@ def accept_challenge(order_id: uuid.UUID, account: str, payload: dict[str, Any])
             if fingerprint != data.get("attested_key", fingerprint):
                 raise ACMEError("badAttestationStatement", "Order already bound to another device key")
             data = {**data, "attested_key": fingerprint}
+            action = "acme_attestation_verified"
         if not challenge_valid(enrollment):
             data = {**data, "validated": datetime.datetime.now(datetime.UTC).isoformat()}
             enrollment.extra = {**enrollment.extra, ACME_ORDER_KEY: data}
             session.add(enrollment)
-            session.commit()
+            enrollment.commit_with_audit(session, action, actor=acme_account_actor(account))
             session.refresh(enrollment)
         return enrollment
 
@@ -248,7 +250,7 @@ async def finalize_order(order_id: uuid.UUID, account: str, csr_der: bytes) -> E
         if "csr_digest" not in data:
             enrollment.extra = {**enrollment.extra, ACME_ORDER_KEY: {**data, "csr_digest": digest}}
             session.add(enrollment)
-            session.commit()
+            enrollment.commit_with_audit(session, "acme_csr_pinned", actor=acme_account_actor(account))
 
     with EngineWrapper.get_session() as session:
         enrollment = _check_order(_locked(session, query), account)
@@ -272,7 +274,7 @@ async def finalize_order(order_id: uuid.UUID, account: str, csr_der: bytes) -> E
                     },
                 }
                 session.add(enrollment)
-                session.commit()
+                enrollment.commit_with_audit(session, "acme_certificate_issued", actor=acme_account_actor(account))
         except CallsignReserved as exc:
             raise ACMEError("unauthorized", "Callsign is already in use", 403) from exc
         except BackendError as exc:
@@ -305,11 +307,13 @@ def _claim_provisioning(order_id: uuid.UUID) -> tuple[Person, list[str], str, fl
             raise NotFound()
         Person.lock_provisioning(session, enrollment.person)
         person = session.get(Person, enrollment.person)
+        data = order_data(enrollment)
         if person is None or person.deleted is not None:
-            enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, None)
-            session.commit()
+            if ACME_PROVISIONING_KEY in data:
+                enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, None)
+                enrollment.commit_with_audit(session, "acme_provisioning_cancelled")
             raise NotFound()
-        provisioning = order_data(enrollment).get(ACME_PROVISIONING_KEY)
+        provisioning = data.get(ACME_PROVISIONING_KEY)
         if provisioning is None:
             return None
         claim = enrollment.claim_acme_operation()
@@ -317,7 +321,7 @@ def _claim_provisioning(order_id: uuid.UUID) -> tuple[Person, list[str], str, fl
             raise ACMEError("serverInternal", "Identity provisioning is in progress. Retry shortly.", 503)
         done: list[str] = list(provisioning["done"])
         enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, {"status": "pending", "done": done})
-        session.commit()
+        enrollment.commit_with_audit(session, "acme_provisioning_started")
         session.refresh(person)
         return person, done, *claim
 
@@ -346,7 +350,12 @@ def _save_provisioning(
         enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, progress)
         if release:
             enrollment.set_acme_order_value(ACME_OPERATION_KEY, None)
-        session.commit()
+        if status is None:
+            enrollment.commit_with_audit(session, "acme_provisioning_completed")
+        elif status == "failed":
+            enrollment.commit_with_audit(session, "acme_provisioning_failed", outcome="failure")
+        else:
+            enrollment.commit_with_audit(session, "acme_provisioning_step", provisioning_step=done[-1])
 
 
 async def retry_provisioning(order_id: uuid.UUID) -> bool:
