@@ -7,6 +7,7 @@ import uuid
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import cryptography.hazmat.primitives.serialization.pkcs12
 import cryptography.x509
@@ -30,8 +31,8 @@ from rasenmaeher_api.db import (
     Person,
     SeenToken,
 )
+from rasenmaeher_api.db import people as people_db
 from rasenmaeher_api.db.dbinit import init_db
-from rasenmaeher_api.db.nonces import ACME_EXPIRY_INDEX
 from rasenmaeher_api.db.errors import (
     BackendError,
     CallsignReserved,
@@ -42,6 +43,7 @@ from rasenmaeher_api.db.errors import (
     TokenReuse,
 )
 from rasenmaeher_api.db.issuedcerts import IssuedCert, record_issued_cert
+from rasenmaeher_api.db.nonces import ACME_EXPIRY_INDEX
 from rasenmaeher_api.db.people import Role
 from rasenmaeher_api.jwtinit import jwt_init
 from rasenmaeher_api.mtlsinit import mtls_init
@@ -578,6 +580,42 @@ def _self_signed_pem(common_name: str) -> str:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("dbinit_sess")
+@pytest.mark.parametrize("outcome", ["rolled_back", "committed", "unknown"])
+async def test_issued_certificate_cleanup_checks_commit_outcome(outcome: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Revoke only after verifying that the signed cert has no committed identity."""
+    callsign = f"certcleanup{secrets.token_hex(4)}"
+    pem = _self_signed_pem(callsign)
+    revoke = AsyncMock()
+    monkeypatch.setattr(people_db, "sign_csr", AsyncMock(return_value=pem))
+    monkeypatch.setattr(people_db, "revoke_pem", revoke)
+    if outcome == "unknown":
+        original_lock = Person._try_lock_callsign
+        lock = Mock()
+        monkeypatch.setattr(Person, "_try_lock_callsign", lock)
+        lock.side_effect = lambda *args: original_lock(*args) if lock.call_count == 1 else False
+
+    with EngineWrapper.get_session() as session, pytest.raises(BackendError, match="No COMMIT response"):
+        async with Person.issue_cert(session, callsign, None, None) as person:
+            certfile = person.certfile
+            if outcome == "committed":
+                session.commit()
+            raise RuntimeError("No COMMIT response")
+
+    if outcome == "rolled_back":
+        revoke.assert_awaited_once_with(pem, cryptography.x509.ReasonFlags.cessation_of_operation)
+        assert not certfile.parent.exists()
+    else:
+        revoke.assert_not_awaited()
+        assert certfile.read_text() == pem
+    if outcome == "committed":
+        assert (await Person.by_callsign(callsign)).certfile == certfile
+    else:
+        with pytest.raises(NotFound):
+            await Person.by_callsign(callsign)
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_record_issued_cert(dbinit_func) -> None:
     """record_issued_cert parses and stores the leaf, is idempotent, never raises"""
     _ = dbinit_func
@@ -596,6 +634,7 @@ def test_callsignreserved_detail_is_explicit() -> None:
     """Only the detail keyword reaches the client, positional messages stay internal"""
     assert CallsignReserved("internal: db said no").detail == "Forbidden"
     assert CallsignReserved("Service CN used as callsign", detail="Callsign reserved").detail == "Callsign reserved"
+
 
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.usefixtures("dbinit_sess")

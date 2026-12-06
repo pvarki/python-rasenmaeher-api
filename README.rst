@@ -114,6 +114,34 @@ attestation payload, which RMAPI ignores in the pilot. RMAPI validates the
 device CSR, signs it with the configured client CA, and returns the certificate
 and chain. Revocation uses the existing RMAPI user revocation flow.
 
+If issuance rolls back after the signer returns a certificate, RMAPI attempts to
+revoke it once the database confirms it was never saved. If the commit outcome
+cannot be established, RMAPI logs the incident and retains the certificate
+directory for investigation.
+
+
+Recovering ACME provisioning
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+After certificate issuance, the admin enrollment list at
+``GET /api/v1/enrollment/list`` shows ``provisioning_status`` as ``pending``,
+``failed``, or ``stale``. An administrator can call
+``POST /api/v1/enrollment/{callsign}/retry-provisioning`` to resume setup
+using the issued certificate. A successful retry clears the marker. If
+setup still fails, the API returns ``503`` and retains the marker.
+
+Provisioning and revocation commit a two-minute ownership claim before
+calling Keycloak, OCSP, or products. Each request stops waiting for
+backends after 90 seconds. A stopped worker or an inconclusive remote
+response leaves the claim in place until it expires. A concurrent operation
+fails promptly while the claim is active. Revoking the identity clears the provisioning marker and further
+provisioning retries return ``404``.
+
+Keycloak reconciliation uses the issued user's UUID email and callsign
+to recover existing setup. Each successful product acknowledgment is
+saved against the current claim. If a timeout or crash leaves a product's
+outcome uncertain, that product may receive the same user UUID on retry.
+
 
 Backend services manifest
 -------------------------
