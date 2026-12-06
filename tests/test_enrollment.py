@@ -722,6 +722,7 @@ async def test_acme_invite_enrollment(
     assert payload["Subject"] == [[["CN", callsign]]]
     assert payload["ClientIdentifier"] == record.acme_client_identifier
     assert payload["ClientIdentifier"] != callsign
+    assert payload["Attest"] is False
     assert payload["HardwareBound"] is True
     assert payload["KeySize"] == 256
     assert payload["UsageFlags"] == 1

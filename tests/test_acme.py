@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from sqlmodel import select
 
 from rasenmaeher_api import productapihelpers
+from rasenmaeher_api.cert import attestation
 from rasenmaeher_api.cert.acme import ACMEError, b64url, decode_b64url
 from rasenmaeher_api.cert.backend import sign_csr
 from rasenmaeher_api.cert.errors import CertError
@@ -39,6 +40,8 @@ from rasenmaeher_api.db.enrollments import (
 )
 from rasenmaeher_api.db.errors import BackendError, NotFound
 from rasenmaeher_api.db.nonces import SeenToken
+from rasenmaeher_api.rmsettings import RMSettings
+from tests.cert.test_attestation import AttestationCA
 
 ORIGIN = "https://localmaeher.dev.pvarki.fi"
 
@@ -215,6 +218,70 @@ async def test_acme_account_retention(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.usefixtures("dbinit_sess")
 @pytest.mark.parametrize("app_instance", ["RSA"], indirect=True)
+@pytest.mark.parametrize("payload", [{}, {"attObj": "opaque", "extra": True}], ids=["empty", "optional-evidence"])
+async def test_acme_issues_without_required_attestation(
+    app_instance: FastAPI,
+    tilauspalvelu_jwt_admin_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, Any],
+) -> None:
+    """The default enrollment still requires its bound account and a valid device CSR."""
+    settings = RMSettings.singleton()
+    assert settings.acme_require_apple_attestation is False
+    monkeypatch.setattr(acme, "_start_provisioning", AsyncMock())
+    admin = tilauspalvelu_jwt_admin_client
+    invite = await admin.post("/api/v1/enrollment/invitecode/create")
+    invite.raise_for_status()
+    callsign = f"acme{secrets.token_hex(4)}"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_instance), base_url=ORIGIN) as client:
+        enrollment = await client.post(
+            "/api/v1/enrollment/invitecode/enroll",
+            json={"invite_code": invite.json()["invite_code"], "callsign": callsign, "acme": True},
+        )
+        enrollment.raise_for_status()
+        (
+            await admin.post(
+                "/api/v1/enrollment/accept",
+                json={"callsign": callsign, "approvecode": enrollment.json()["approvecode"]},
+            )
+        ).raise_for_status()
+        record = await Enrollment.by_callsign(callsign)
+        directory = (await client.get("/api/v1/acme/directory")).json()
+        apple = ACMEClient(
+            client, directory, (await client.head(urlsplit(directory["newNonce"]).path)).headers["Replay-Nonce"]
+        )
+        await apple.register()
+        order = await apple.send(
+            directory["newOrder"],
+            {"identifiers": [{"type": "permanent-identifier", "value": record.acme_client_identifier}]},
+        )
+        order.raise_for_status()
+        assert acme.order_data(await Enrollment.by_callsign(callsign))["require_attestation"] is False
+        monkeypatch.setattr(settings, "acme_require_apple_attestation", True)
+
+        finalize = order.json()["finalize"]
+        device_key = ec.generate_private_key(ec.SECP256R1())
+        device_csr = csr(callsign, device_key)
+        assert (await apple.send(finalize, device_csr)).json()["type"].endswith(":orderNotReady")
+        authorization = await apple.send(order.json()["authorizations"][0])
+        challenge = authorization.json()["challenges"][0]["url"]
+        other_nonce = (await client.head(urlsplit(directory["newNonce"]).path)).headers["Replay-Nonce"]
+        other = ACMEClient(client, directory, other_nonce)
+        await other.register()
+        assert (await other.send(challenge, payload)).status_code == 403
+        assert (await apple.send(order.headers["Location"])).json()["status"] == "pending"
+        assert (await apple.send(challenge, payload)).json()["status"] == "valid"
+        assert (await apple.send(challenge, payload)).json()["status"] == "valid"
+        assert (await apple.send(order.headers["Location"])).json()["status"] == "ready"
+        assert (await apple.send(finalize, csr("differentcallsign", device_key))).json()["type"].endswith(":badCSR")
+        assert (await apple.send(finalize, csr(callsign, device_key, x509.DNSName("other.example")))).status_code == 400
+        assert (await apple.send(finalize, device_csr)).json()["status"] == "valid"
+        assert "attested_key" not in acme.order_data(await Enrollment.by_callsign(callsign))
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("dbinit_sess")
+@pytest.mark.parametrize("app_instance", ["RSA"], indirect=True)
 async def test_apple_acme_issuance(
     app_instance: FastAPI,
     tilauspalvelu_jwt_admin_client: TestClient,
@@ -222,6 +289,8 @@ async def test_apple_acme_issuance(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Issue once for an approved profile and recover from signer and provisioning failures."""
+    settings = RMSettings.singleton()
+    monkeypatch.setattr(settings, "acme_require_apple_attestation", True)
     admin = tilauspalvelu_jwt_admin_client
     invite = await admin.post("/api/v1/enrollment/invitecode/create")
     invite.raise_for_status()
@@ -277,7 +346,7 @@ async def test_apple_acme_issuance(
         identity = plistlib.loads(profile.content)["PayloadContent"][0]
         assert identity["DirectoryURL"] == f"{ORIGIN}/api/v1/acme/directory"
         assert identity["ClientIdentifier"] == record.acme_client_identifier
-        assert identity["Attest"] is False
+        assert identity["Attest"] is True
 
         order = await apple.send(directory["newOrder"], identifier)
         assert order.status_code == 201
@@ -299,12 +368,31 @@ async def test_apple_acme_issuance(
         assert (await apple.send(challenge["url"])).json() == challenge
         assert challenge["status"] == "pending"
         assert (await other.send(challenge["url"], {"attObj": "opaque"})).status_code == 403
+        ca = AttestationCA()
+        monkeypatch.setattr(attestation, "APPLE_ATTESTATION_ROOT", ca.root)
+        monkeypatch.setattr(settings, "acme_require_apple_attestation", False)
+        refused = await apple.send(challenge["url"], {})
+        assert refused.json()["type"].endswith(":badAttestationStatement")
+        strict_order = await Enrollment.by_callsign(callsign)
+        strict_meta = dict(acme.order_data(strict_order))
+        assert strict_meta.pop("require_attestation") is True
+        with EngineWrapper.get_session() as session:
+            strict_order.extra = {**strict_order.extra, ACME_ORDER_KEY: strict_meta}
+            session.add(strict_order)
+            session.commit()
+        for payload in ({}, {"attObj": "opaque"}, {"attObj": ca.issue("another-token", device_key)}, b"invalid"):
+            assert (await apple.send(challenge["url"], payload)).status_code == 400
+        assert (await apple.send(order_url)).json()["status"] == "pending"
+        evidence = {"attObj": ca.issue(challenge["token"], device_key)}
         nonce = apple.nonce
-        assert (await apple.send(challenge["url"], {"attObj": "opaque"})).json()["status"] == "valid"
-        assert (await apple.send(challenge["url"], {}, nonce=nonce)).json()["type"].endswith(":badNonce")
-        for payload in ({}, b"\xff"):
-            assert (await apple.send(challenge["url"], payload)).json()["status"] == "valid"
+        assert (await apple.send(challenge["url"], evidence)).json()["status"] == "valid"
+        assert (await apple.send(challenge["url"], evidence, nonce=nonce)).json()["type"].endswith(":badNonce")
+        assert (await apple.send(challenge["url"], evidence)).json()["status"] == "valid"
+        another_key = ec.generate_private_key(ec.SECP256R1())
+        other_evidence = {"attObj": ca.issue(challenge["token"], another_key)}
+        assert (await apple.send(challenge["url"], other_evidence)).status_code == 400
         assert (await apple.send(order_url)).json()["status"] == "ready"
+        assert (await apple.send(finalize, csr(callsign, another_key))).json()["type"].endswith(":badCSR")
         assert (await apple.send(finalize, csr("differentcallsign", device_key))).json()["type"].endswith(":badCSR")
         assert (await apple.send(finalize, csr(callsign, device_key, x509.DNSName("other.example")))).status_code == 400
 

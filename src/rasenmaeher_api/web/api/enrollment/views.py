@@ -218,7 +218,7 @@ async def get_acme_profile(request: Request) -> Response:
                 "KeyType": "ECSECPrimeRandom",
                 "KeySize": 256,
                 "HardwareBound": True,
-                "Attest": False,
+                "Attest": acme.requires_attestation(enrollment),
                 "UsageFlags": 1,
                 "ExtendedKeyUsage": [ExtendedKeyUsageOID.CLIENT_AUTH.dotted_string],
             }

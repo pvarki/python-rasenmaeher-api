@@ -1,6 +1,7 @@
 """Validation shared by the Apple ACME order and its certificate signer."""
 
 import base64
+import hashlib
 import re
 
 from cryptography import x509
@@ -35,7 +36,13 @@ def decode_b64url(value: str) -> bytes:
     return data
 
 
-def validate_device_csr(der: bytes, callsign: str, identifier: str) -> str:
+def key_fingerprint(key: ec.EllipticCurvePublicKey) -> str:
+    """Identify a device public key across its attestation and signing request."""
+    spki = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return b64url(hashlib.sha256(spki).digest())
+
+
+def validate_device_csr(der: bytes, callsign: str, identifier: str, attested_key: str | None) -> str:
     """Validate the signed CSR and allow only the identity requested by the profile."""
     try:
         csr = x509.load_der_x509_csr(der)
@@ -44,6 +51,7 @@ def validate_device_csr(der: bytes, callsign: str, identifier: str) -> str:
         if not (
             isinstance(key, ec.EllipticCurvePublicKey)
             and isinstance(key.curve, ec.SECP256R1)
+            and (attested_key is None or key_fingerprint(key) == attested_key)
             and isinstance(csr.signature_hash_algorithm, hashes.SHA256)
             and csr.is_signature_valid
             and csr.subject == x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, callsign)])
