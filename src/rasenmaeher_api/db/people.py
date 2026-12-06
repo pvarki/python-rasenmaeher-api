@@ -217,23 +217,29 @@ class Person(ORMBaseModel, table=True):
             raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
 
     def _mark_deleted(self, session: Session, reason: str | None = None) -> tuple[uuid.UUID, str, float] | None:
-        from .enrollments import ACME_PROVISIONING_KEY, Enrollment
+        from .enrollments import ACME_ORDER_KEY, ACME_PROVISIONING_KEY, Enrollment
 
         self.lock_provisioning(session, self.pk)
         session.add(self)
         session.refresh(self)
         enrollment = session.exec(select(Enrollment).where(Enrollment.person == self.pk)).first()
         operation = None
+        cancelled_provisioning = False
         if enrollment is not None and enrollment.acme_client_identifier is not None:
             claim = enrollment.claim_acme_operation()
             if claim is None:
                 raise HTTPException(status_code=409, detail="Identity provisioning or revocation is in progress")
             operation = (enrollment.pk, *claim)
+            order = enrollment.extra.get(ACME_ORDER_KEY)
+            cancelled_provisioning = isinstance(order, dict) and ACME_PROVISIONING_KEY in order
             enrollment.set_acme_order_value(ACME_PROVISIONING_KEY, None)
         if self.deleted is None:
             self.deleted = datetime.datetime.now(datetime.UTC)
             self.revoke_reason = reason
-        session.commit()
+        if enrollment is not None and cancelled_provisioning:
+            enrollment.commit_with_audit(session, "acme_provisioning_cancelled")
+        else:
+            session.commit()
         session.refresh(self)
         return operation
 

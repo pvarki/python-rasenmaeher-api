@@ -223,11 +223,13 @@ async def test_acme_issues_without_required_attestation(
     app_instance: FastAPI,
     tilauspalvelu_jwt_admin_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     payload: dict[str, Any],
 ) -> None:
     """The default enrollment still requires its bound account and a valid device CSR."""
     settings = RMSettings.singleton()
     assert settings.acme_require_apple_attestation is False
+    caplog.set_level("AUDIT")
     monkeypatch.setattr(acme, "_start_provisioning", AsyncMock())
     admin = tilauspalvelu_jwt_admin_client
     invite = await admin.post("/api/v1/enrollment/invitecode/create")
@@ -278,6 +280,15 @@ async def test_acme_issues_without_required_attestation(
         assert (await apple.send(finalize, device_csr)).json()["status"] == "valid"
         assert "attested_key" not in acme.order_data(await Enrollment.by_callsign(callsign))
 
+    actions = [
+        vars(entry).get("event.action")
+        for entry in caplog.records
+        if vars(entry).get("enrollment_id") == str(record.pk)
+    ]
+    assert actions.count("acme_challenge_accepted") == 1
+    assert "acme_attestation_verified" not in actions
+    assert actions.count("acme_certificate_issued") == 1
+
 
 @pytest.mark.asyncio(loop_scope="session")
 @pytest.mark.usefixtures("dbinit_sess")
@@ -287,8 +298,10 @@ async def test_apple_acme_issuance(
     tilauspalvelu_jwt_admin_client: TestClient,
     tilauspalvelu_jwt_user_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Issue once for an approved profile and recover from signer and provisioning failures."""
+    caplog.set_level("AUDIT")
     settings = RMSettings.singleton()
     monkeypatch.setattr(settings, "acme_require_apple_attestation", True)
     admin = tilauspalvelu_jwt_admin_client
@@ -567,6 +580,44 @@ async def test_apple_acme_issuance(
         assert await person.revoke(x509.ReasonFlags.privilege_withdrawn)
         assert revoke.await_count == 2
         notify_revoked.assert_awaited_once()
+
+        audits = [vars(entry) for entry in caplog.records if vars(entry).get("enrollment_id") == str(issued_id)]
+        for action, state, outcome, count in (
+            ("acme_order_bound", "awaiting_acme", "success", 1),
+            ("acme_attestation_verified", "awaiting_acme", "success", 1),
+            ("acme_csr_pinned", "awaiting_acme", "success", 1),
+            ("acme_certificate_issued", "approved", "success", 1),
+            ("acme_provisioning_started", "approved", "success", 2),
+            ("acme_provisioning_step", "approved", "success", 5),
+            ("acme_provisioning_failed", "approved", "failure", 1),
+            ("acme_provisioning_completed", "approved", "success", 1),
+            ("acme_provisioning_cancelled", "approved", "success", 1),
+        ):
+            matches = [event for event in audits if event["event.action"] == action]
+            assert len(matches) == count, action
+            for event in matches:
+                assert event["destination.user.name"] == callsign
+                assert event["enrollment_state"] == state
+                assert event["event.outcome"] == outcome
+        assert sorted(
+            event["provisioning_step"] for event in audits if event["event.action"] == "acme_provisioning_step"
+        ) == ["keycloak", "pfx", "product:fake", "product:interoptest", "product:nonexistent"]
+        failures = {
+            (event["event.action"], event.get("error_code")) for event in audits if event["event.outcome"] == "failure"
+        }
+        assert {("acme_challenge", "badAttestationStatement"), ("acme_finalize", "serverInternal")} <= failures
+        sensitive = (
+            invite_code,
+            approval["approvecode"],
+            invited.json()["jwt"],
+            identity["ClientIdentifier"],
+            apple.account.rsplit("/", 1)[-1],
+            nonce,
+            challenge["token"],
+            evidence["attObj"],
+            request["csr"],
+        )
+        assert not any(secret in repr(audits) for secret in sensitive)
 
         stale = f"acme{secrets.token_hex(4)}"
         expired = await client.post(

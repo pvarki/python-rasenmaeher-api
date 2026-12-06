@@ -36,6 +36,11 @@ def decode_b64url(value: str) -> bytes:
     return data
 
 
+def acme_account_actor(account: str) -> str:
+    """Identify a verified ACME account in the audit trail without logging its public key."""
+    return "acme:" + hashlib.sha256(account.encode("ascii")).hexdigest()
+
+
 def key_fingerprint(key: ec.EllipticCurvePublicKey) -> str:
     """Identify a device public key across its attestation and signing request."""
     spki = key.public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)

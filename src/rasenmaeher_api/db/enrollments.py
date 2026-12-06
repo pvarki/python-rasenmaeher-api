@@ -11,6 +11,7 @@ import warnings
 from collections.abc import AsyncGenerator
 from typing import Any
 
+from libpvarki.logging import add_trace_and_audit
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.sql import func
@@ -18,6 +19,7 @@ from sqlmodel import Field, Session, select
 from starlette.exceptions import HTTPException
 
 from ..rmsettings import RMSettings
+from ..web.api.utils.auditcontext import build_audit_extra
 from ..web.api.utils.csr_utils import verify_csr
 from .base import ORMBaseModel
 from .engine import EngineWrapper
@@ -186,6 +188,33 @@ class Enrollment(ORMBaseModel, table=True):
     )
     csr: str | None = Field(default=None, nullable=True)
 
+    def commit_with_audit(
+        self,
+        session: Session,
+        action: str,
+        *,
+        actor: str | None = None,
+        outcome: str = "success",
+        provisioning_step: str | None = None,
+    ) -> None:
+        """Log an enrollment transition only after its transaction commits."""
+        extra = build_audit_extra(
+            action=action,
+            outcome=outcome,
+            actor=actor,
+            target=self.callsign,
+            enrollment_id=str(self.pk),
+            enrollment_state=EnrollmentState(self.state).name.lower(),
+        )
+        if provisioning_step is not None:
+            extra["provisioning_step"] = provisioning_step
+        if not hasattr(LOGGER, "audit"):
+            add_trace_and_audit()
+        session.commit()
+        LOGGER.audit(  # type: ignore[attr-defined]
+            "Enrollment %s: %s (%s)", extra["enrollment_id"], action, extra["enrollment_state"], extra=extra
+        )
+
     @property
     def acme_client_identifier(self) -> str | None:
         """Get the opaque identifier reserved for this device enrollment."""
@@ -272,7 +301,7 @@ class Enrollment(ORMBaseModel, table=True):
             self.decided_on = datetime.datetime.now(datetime.UTC)
             self.person = person.pk
             session.add(self)
-            session.commit()
+            self.commit_with_audit(session, "enrollment_approved", actor=approver.callsign)
             session.refresh(self)
             return person
 
@@ -290,10 +319,13 @@ class Enrollment(ORMBaseModel, table=True):
                 or (self.state != EnrollmentState.PENDING and (expires_at is None or now < expires_at))
             ):
                 return False
+            action = (
+                "enrollment_acme_approved" if self.state == EnrollmentState.PENDING else "enrollment_acme_reapproved"
+            )
             self.state = EnrollmentState.AWAITING_ACME
             self.decided_by = approver.pk
             self.decided_on = now
-            session.commit()
+            self.commit_with_audit(session, action, actor=approver.callsign)
             session.refresh(self)
         return True
 
@@ -317,7 +349,7 @@ class Enrollment(ORMBaseModel, table=True):
             self.state = EnrollmentState.REJECTED
             self.decided_by = decider.pk
             self.decided_on = datetime.datetime.now(datetime.UTC)
-            session.commit()
+            self.commit_with_audit(session, "enrollment_rejected", actor=decider.callsign)
             session.refresh(self)
 
     @classmethod
@@ -374,7 +406,7 @@ class Enrollment(ORMBaseModel, table=True):
                 self._lock_acme(session)
             code = await Enrollment._generate_unused_code()
             self.approvecode = code
-            session.commit()
+            self.commit_with_audit(session, "enrollment_code_reset")
             return code
 
     @classmethod
@@ -440,7 +472,7 @@ class Enrollment(ORMBaseModel, table=True):
                 csr=csr,
             )
             session.add(obj)
-            session.commit()
+            obj.commit_with_audit(session, "enrollment_created")
             session.refresh(obj)
             return obj
 
