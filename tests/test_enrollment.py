@@ -1,22 +1,30 @@
 """Test enrollment endpoint"""
 
+import datetime
 import logging
+import plistlib
 import secrets
 import uuid
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import cryptography.hazmat.primitives.serialization.pkcs12
 import pytest
 from async_asgi_testclient import TestClient  # type: ignore[import-untyped]
 from cryptography import x509
 from libpvarki.mtlshelp.csr import async_create_client_csr, async_create_keypair
+from multikeyjwt import Issuer
 
 from rasenmaeher_api.db import (
     EngineWrapper,
+    Enrollment,
     EnrollmentPool,
+    EnrollmentState,
     Person,
+    enrollments,
 )
+from rasenmaeher_api.db.enrollments import ACME_AUTHORIZATION_LIFETIME
 from rasenmaeher_api.rmsettings import RMSettings
 from tests.cert.helpers import CsrFactory, invalidate_signature
 
@@ -652,6 +660,105 @@ async def test_enroll_with_invite_code(
     resp.raise_for_status()
 
     del unauth_client_session.headers["Authorization"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.usefixtures("dbinit_sess")
+@pytest.mark.parametrize("app_instance", ["RSA"], indirect=True)
+async def test_acme_invite_enrollment(
+    tilauspalvelu_jwt_admin_client: TestClient,
+    tilauspalvelu_jwt_user_client: TestClient,
+    unauth_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Approve a device enrollment, then verify only an admin can renew its expired approval."""
+    admin = tilauspalvelu_jwt_admin_client
+    invite = await admin.post("/api/v1/enrollment/invitecode/create")
+    invite.raise_for_status()
+    callsign = f"acme{secrets.token_hex(4)}"
+    enroll_url = "/api/v1/enrollment/invitecode/enroll"
+    profile_url = "/api/v1/enrollment/acme-profile"
+    enrollment_request = {"invite_code": invite.json()["invite_code"], "callsign": callsign, "acme": True}
+
+    assert (await unauth_client.get(profile_url)).status_code == 403
+    assert (await unauth_client.post(enroll_url, json={**enrollment_request, "csr": "device-csr"})).status_code == 422
+    enrollment = await unauth_client.post(enroll_url, json=enrollment_request)
+    enrollment.raise_for_status()
+    assert (await unauth_client.post(enroll_url, json=enrollment_request)).status_code == 400
+
+    auth_header = {"Authorization": f"Bearer {enrollment.json()['jwt']}"}
+    accept_url = "/api/v1/enrollment/accept"
+    accept_request = {"callsign": callsign, "approvecode": enrollment.json()["approvecode"]}
+    assert (await unauth_client.get(profile_url, headers=auth_header)).status_code == 409
+    assert (await admin.post(accept_url, json={**accept_request, "approvecode": "invalid"})).status_code == 403
+    approved = await admin.post(accept_url, json=accept_request)
+    approved.raise_for_status()
+    assert (await admin.post(accept_url, json=accept_request)).status_code == 409
+
+    status_url = f"/api/v1/enrollment/status?callsign={callsign}"
+    list_url = f"/api/v1/enrollment/list?code={accept_request['approvecode']}"
+    status = await unauth_client.get(status_url, headers=auth_header)
+    assert status.json()["callsign"] == callsign
+    assert status.json()["status"] == EnrollmentState.AWAITING_ACME
+    record = await Enrollment.by_callsign(callsign)
+    assert record.person is None
+    assert record.csr is None
+    assert record.decided_on is not None
+    assert record.acme_authorization_expires_at == record.decided_on + datetime.timedelta(hours=1)
+    assert datetime.datetime.fromisoformat(status.json()["acme_authorization_expires_at"]) == (
+        record.acme_authorization_expires_at
+    )
+
+    assert (await admin.get(profile_url)).status_code == 403
+    other_jwt = Issuer().issue({"sub": callsign, "enrollment_id": str(uuid.uuid4())})
+    assert (await unauth_client.get(profile_url, headers={"Authorization": f"Bearer {other_jwt}"})).status_code == 403
+    profile = await unauth_client.get(profile_url, headers={**auth_header, "Host": "other.example.test:8443"})
+    profile.raise_for_status()
+    assert profile.headers["content-type"] == "application/x-apple-aspen-config"
+    assert profile.headers["cache-control"] == "no-store"
+    payload = plistlib.loads(profile.content)["PayloadContent"][0]
+    assert payload["PayloadType"] == "com.apple.security.acme"
+    assert payload["DirectoryURL"] == "https://localmaeher.dev.pvarki.fi/api/v1/acme/directory"
+    assert payload["Subject"] == [[["CN", callsign]]]
+    assert payload["ClientIdentifier"] == record.acme_client_identifier
+    assert payload["ClientIdentifier"] != callsign
+    assert payload["HardwareBound"] is True
+    assert payload["KeySize"] == 256
+    assert payload["UsageFlags"] == 1
+    assert payload["ExtendedKeyUsage"] == ["1.3.6.1.5.5.7.3.2"]
+    assert (await unauth_client.get(profile_url, headers=auth_header)).content == profile.content
+
+    deadline = datetime.datetime.now(datetime.UTC)
+    with EngineWrapper.get_session() as session:
+        record.decided_on = deadline - ACME_AUTHORIZATION_LIFETIME
+        session.add(record)
+        session.commit()
+    assert (await unauth_client.get(profile_url, headers=auth_header)).status_code == 410
+    expired = (await unauth_client.get(status_url, headers=auth_header)).json()
+    assert datetime.datetime.fromisoformat(expired["acme_authorization_expires_at"]) == deadline
+    expired_row = (await admin.get(list_url)).json()["callsign_list"][0]
+    assert datetime.datetime.fromisoformat(expired_row["acme_authorization_expires_at"]) == deadline
+    assert (await unauth_client.post(accept_url, json=accept_request, headers=auth_header)).status_code == 403
+    assert (await tilauspalvelu_jwt_user_client.post(accept_url, json=accept_request)).status_code == 403
+    assert (await admin.post(accept_url, json={**accept_request, "approvecode": "invalid"})).status_code == 403
+    with monkeypatch.context() as patch:
+        clock = Mock(wraps=datetime)
+        patch.setattr(enrollments, "datetime", clock)
+        clock.datetime.now.return_value = deadline - datetime.timedelta(microseconds=1)
+        assert (await admin.post(accept_url, json=accept_request)).status_code == 409
+        clock.datetime.now.return_value = deadline
+        (await admin.post(accept_url, json=accept_request)).raise_for_status()
+    assert (await unauth_client.get(profile_url, headers=auth_header)).content == profile.content
+    assert (await admin.post(accept_url, json=accept_request)).status_code == 409
+    renewed_row = (await admin.get(list_url)).json()["callsign_list"][0]
+    assert datetime.datetime.fromisoformat(renewed_row["acme_authorization_expires_at"]) == (
+        deadline + ACME_AUTHORIZATION_LIFETIME
+    )
+
+    locked = await admin.post("/api/v1/enrollment/lock", json={"callsign": callsign, "lock_reason": "Revoked approval"})
+    locked.raise_for_status()
+    assert (await admin.post(accept_url, json=accept_request)).status_code == 409
+    assert (await unauth_client.get(profile_url, headers=auth_header)).status_code == 409
 
 
 # ENROLL WITH CSR (and invite-code
