@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from keycloak.exceptions import KeycloakDeleteError  # type: ignore[import-untyped]
 from libpvarki.schemas.product import UserCRUDRequest
 
 from rasenmaeher_api.kchelpers import KCClient, KCUserData
@@ -47,3 +48,18 @@ async def test_keycloak_resumes_only_the_issued_identity(monkeypatch: pytest.Mon
     assert groups.await_count == 2
     assert await kc.delete_kc_user(KCUserData(productdata=product), resume=True)
     kc.kcadmin.a_delete_user.assert_awaited_once_with(existing["id"])
+
+
+@pytest.mark.asyncio
+async def test_delete_kc_user_accepts_already_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A retried revocation treats a missing Keycloak user as deleted, but not other errors."""
+    monkeypatch.setattr(RMSettings.singleton(), "kc_enabled", True)
+    product = UserCRUDRequest(uuid="identity", callsign="testcallsign", x509cert="issued certificate")
+    kc = KCClient(MagicMock())
+    kc.kcadmin.a_delete_user = AsyncMock(
+        side_effect=[KeycloakDeleteError("User not found", response_code=404), KeycloakDeleteError("Boom", 500)]
+    )
+    user = KCUserData(productdata=product, kc_id="kc-user-id")
+    assert await kc.delete_kc_user(user)
+    with pytest.raises(KeycloakDeleteError):
+        await kc.delete_kc_user(user)

@@ -244,7 +244,13 @@ class KCClient:
         if not user_id:
             LOGGER.error("No KC id defined")
             return False
-        await self.kcadmin.a_delete_user(user_id)
+        try:
+            await self.kcadmin.a_delete_user(user_id)
+        except KeycloakError as exc:
+            # A retried revocation may find the user already deleted.
+            if exc.response_code != 404:
+                raise
+            LOGGER.info("Keycloak user %s was already deleted", user_id)
         return True
 
     async def client_access_token(self) -> dict[str, str | int]:
