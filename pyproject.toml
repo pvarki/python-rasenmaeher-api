@@ -107,6 +107,8 @@ junit_family="xunit2"
 addopts="--cov=rasenmaeher_api --cov-fail-under=65 --cov-branch"
 asyncio_mode="strict"
 asyncio_default_fixture_loop_scope = "session"
+# Dump every thread's stack when a test runs this long, so a hung CI job shows where it stopped.
+faulthandler_timeout = 180
 
 [tool.coverage.run]
 omit = ["tests/*"]
