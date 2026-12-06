@@ -70,6 +70,9 @@ def _load_material(cert_pem: bytes, key_pem: bytes) -> SignerMaterial:
     """Parse PEMs into SignerMaterial, enforcing a supported (EC or RSA) key type"""
     cert = x509.load_pem_x509_certificate(cert_pem)
     key = serialization.load_pem_private_key(key_pem, password=None)
+    # TODO: accept ML-DSA once cert-manager can mint a post-quantum CA (v1.21 only does
+    # RSA/ECDSA/Ed25519). Needs mldsa.MLDSA{44,65,87}PrivateKey here, the Raw public key
+    # bytes for key_hashes, and algorithm=None in the responder's builder.sign().
     if not isinstance(key, (ec.EllipticCurvePrivateKey, rsa.RSAPrivateKey)):
         raise CertManagerError(f"OCSP CA key is {type(key).__name__}, expected an EC or RSA key")
     return SignerMaterial(cert=cert, key=key)
