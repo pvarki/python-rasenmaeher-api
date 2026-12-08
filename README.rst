@@ -502,3 +502,167 @@ Upgrading to multikeyjwt 1.8 also changes existing authentication: any
 Authorization header takes precedence over cookies, including invalid/empty
 headers. Cookie clients must omit unusable headers. Optional JWT authentication
 returns ``None`` on invalid credentials; existing mTLS fallback remains usable.
+
+Federation Hub (proposed)
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Status: proposal for review; not implemented. None of these routes exist yet.
+
+This extension federates deployments through a TAK Federation Hub instead of
+direct TAK-to-TAK connections. One deployment, the hub deployment, runs the hub
+as a new manifest product ``fedhub``. Every deployment, also the hub
+deployment's own TAK Server, connects to the hub. The hub policy decides which
+deployment sends to which. The rules above stay valid unless this section
+changes them. This version supports only rules that pass all groups. Group
+lists, federation settings, hop limits and missions come later.
+
+Products and routes. The last path segment is the operation and the signed
+``federation_action``. RMAPI dispatches each operation to one manifest product,
+as it does now. Without a ``fedhub`` product, every hub route returns 404
+``fedhub_not_installed``.
+
+* ``tak`` (every deployment): ``POST /api/v1/federation/tak/hub_outgoing``,
+  ``GET /api/v1/federation/tak/state`` and
+  ``POST /api/v1/federation/tak/hub_outgoing_remove``.
+* ``fedhub`` (hub deployment only): ``POST hub_trust``, ``POST hub_restart``,
+  ``PUT hub_policy``, ``GET hub_state``, ``POST hub_disconnect`` and
+  ``POST hub_untrust``, all under ``/api/v1/federation/fedhub/``.
+
+Token changes for the new operations:
+
+* ``body_sha256`` is required. It is the lower-case hex SHA-256 of the exact
+  raw request body. GET requests sign the SHA-256 of an empty body.
+* ``remote_base`` is required for ``hub_trust``, ``hub_outgoing`` and
+  ``hub_outgoing_remove``, and must match the body. The other new operations
+  reject it. ``federation_direction`` stays specific to ``trust``.
+* ``policy_version`` is required for ``hub_policy`` and must equal the body
+  value.
+* Only a separately provisioned orchestrator key, for example
+  ``FEDERATION_JWT_PUBKEY_B64``, can sign them. Today any trusted signing key
+  can sign federation calls.
+
+Send the exact bytes that you hash::
+
+    raw = json.dumps({"remote_base": "quiet-lynx.example.org"}).encode()
+    claims["body_sha256"] = hashlib.sha256(raw).hexdigest()
+
+Common rules:
+
+* Each write sets a desired state. A repeat with the same body changes nothing
+  and returns ``changed: false``. ``hub_restart`` restarts every time.
+* Each product finishes in 20 seconds plus at most 3 seconds of lock wait.
+  RMAPI keeps its 30-second budget. Callers wait at least 35 seconds.
+* Each product runs one federation operation at a time. takintegration uses
+  its existing lock, fedhub its own.
+* Errors, statuses, retries and audits follow the rules above. Audits also
+  record ``body_sha256`` and ``policy_version``.
+* CA fingerprints are SHA-256 in upper-case hex pairs with colons.
+
+The hub has its own CA. fedhub creates it at first start and publishes the
+certificate at ``https://<hub deployment>/ca/public/fedhub_ca.pem``. The hub CA
+signs only the hub's own certificates. For federation, each deployment trusts
+only the hub CA and no other deployment's CA. The hub management API is not
+published; fedhub calls it with a client certificate from the hub CA.
+
+``hub_outgoing`` (tak) takes ``{"remote_base": "<hub deployment>",
+"hub_ca_fingerprint": "<fingerprint>"}``. The orchestrator reads the
+fingerprint from ``hub_state``. takintegration does these steps in order:
+
+1. Download ``https://<remote_base>/ca/public/fedhub_ca.pem``. If its SHA-256
+   is not ``hub_ca_fingerprint``, return 409 ``hub_ca_mismatch`` and change
+   nothing.
+2. Add the hub CA to the federation truststore if it is missing.
+3. Set the hub CA group to ``default`` ``BOTH``.
+4. Create or keep the outgoing connection ``fedhub`` to
+   ``fedhub.<remote_base>`` port 9102: protocol 2, TLS, no token, 30-second
+   reconnect interval, unlimited retries, enabled.
+
+A ``fedhub`` connection with other settings returns 409 ``outgoing_conflict``,
+so a deployment connects to one hub at a time. To move it, call
+``hub_outgoing_remove`` first. Step 3 must come before the first connection,
+because TAK copies CA groups to the federate record only then. If ``state``
+shows a hub federate without groups, ``hub_outgoing`` deletes that federate
+record and lets the connection start again. The response is like
+``outgoing``, with ``address``, ``port: 9102`` and ``hub_ca_fingerprint``.
+
+``state`` (tak, no body) reads back the ``fedhub`` connection (address, port,
+enabled, status, last error), the hub federate record (id is the hub server
+certificate fingerprint; inbound and outbound groups,
+``federatedGroupMapping``, ``fallbackWhenNoGroupMappings``, ``shareAlerts``)
+and the hub CA groups. After a hub restart, TAK can show ``CONNECTED`` for
+about 30 seconds. ``hub_state`` is authoritative.
+
+``hub_trust`` (fedhub) takes ``{"remote_base": "<deployment>"}``. It downloads
+the peer's ``/ca/public/intermediate_ca.pem``, as ``trust`` does, and adds it
+to the hub if it is new (nickname: first label of the host name). Call it for
+every deployment, also the hub deployment. The response has ``ca_fingerprint``,
+``group_uid`` (``<CA subject DN>-<lower-case SHA-256 without colons>``) and
+``restart_required``, which is true for a new CA.
+
+``hub_restart`` (fedhub) takes ``{}``. It restarts the hub broker so that new
+CAs take effect. **All hub connections drop** for about 30 seconds. Call it
+once after a batch of ``hub_trust`` calls, and only if one returned
+``restart_required``.
+
+``hub_policy`` (fedhub, PUT) takes the full target policy::
+
+    {
+      "policy_version": 42,
+      "nodes": [
+        {"id": "pst", "ca_fingerprint": "<fingerprint>"},
+        {"id": "1k", "ca_fingerprint": "<fingerprint>"}
+      ],
+      "edges": [{"from": "1k", "to": "pst", "groups": "all"}]
+    }
+
+Node ids are unique and match ``^[a-z0-9][a-z0-9-]{0,29}$``. Edges refer to
+existing nodes, with no self-edges and no duplicates. ``groups`` must be
+``"all"``; a list returns 422 ``groups_not_supported``. No node may use the hub
+CA. A fingerprint that the hub does not trust returns 409 ``ca_not_trusted``.
+fedhub translates the policy to the Federation Hub 5.9 ``v3`` format, named
+``orchestrator-v<policy_version>``: one ``FederationGroup`` entity per node
+(``name`` is the group uid, enabled, not interconnected) and one ``allgroups``
+rule per edge. If the active policy differs, fedhub saves and activates the new
+one, then deletes ``orchestrator-v*`` policies older than the previous one. It
+touches no other policies. Activation takes effect in less than a second and
+drops no connections. The hub refuses a deployment that is not a node. A node
+without edges connects but sends and receives nothing.
+
+``hub_state`` (fedhub, no body) returns ``policy_version`` (from the active
+policy name; null for other policies), ``hub_ca_fingerprint``, ``nodes`` and
+``edges`` translated back, ``known_cas`` (fingerprint, nickname,
+``hub_group``; only the hub CA has ``hub_group: true``) and ``connections``.
+
+Detach operations:
+
+* ``hub_disconnect`` (fedhub) takes ``{"ca_fingerprint": "<fingerprint>"}``
+  and drops the connections of that CA group. Other connections stay up.
+* ``hub_untrust`` (fedhub) takes the same body and deletes the CA from the hub.
+  **All hub connections drop**, so batch it like ``hub_restart``.
+* ``hub_outgoing_remove`` (tak) takes ``{"remote_base": "<hub deployment>"}``
+  and deletes the ``fedhub`` connection.
+
+To join a deployment, read ``hub_ca_fingerprint`` once from ``hub_state``. Then:
+
+1. ``hub_trust`` on the hub deployment, with the joining deployment as peer.
+2. ``hub_restart``, only if needed. Batch several deployments.
+3. ``hub_policy`` version n, with the deployment as a node and no new edges.
+4. ``hub_outgoing`` on the joining deployment.
+5. ``state`` until ``CONNECTED``, and ``hub_state`` until the connection is
+   listed.
+6. ``hub_policy`` version n+1, with the new edges.
+7. ``hub_state`` and ``state`` to read back the result.
+
+The hub deployment's own TAK Server joins with the same steps. To change the
+policy, send the full new target to ``hub_policy``. A narrower policy stops new
+data but does not remove data that already arrived; for example, a repeated
+alert keeps repeating. To detach a deployment, send ``hub_policy`` without its
+node and edges, call ``hub_disconnect``, call ``hub_outgoing_remove`` on the
+deployment, and later, in a batch, call ``hub_untrust``.
+
+``tests/data/federation/hub_fixtures.json`` has, for each operation, the exact
+raw body, the token claims without time claims, ``iss``, ``sub`` and nonce, and
+the response. It also has error examples and the ``v3`` translation of the
+``hub_policy`` example. ``tests/federation/test_hub_fixtures.py`` checks that
+the file is consistent. The orchestrator, RMAPI, takintegration and fedhub
+should all test against this one file.
