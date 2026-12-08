@@ -247,31 +247,27 @@ async def add_interop(
     return resp
 
 
-@router.get("/proxy/{tgtproduct}/{tgtpath:path}", dependencies=[Depends(ValidUser(auto_error=True))])
-async def get_product_proxy(
-    tgtproduct: str,
-    tgtpath: str,
-    request: Request,
-) -> Response:
-    """Proxy request to the product in any path, POSTing the user context"""
+async def _proxy_as(person: Person, tgtproduct: str, tgtpath: str, *, actor: Person | None = None) -> Response:
+    """Proxy GET to product path, POSTing the given person as user context"""
     rmconf = RMSettings.singleton()
     manifest = rmconf.kraftwerk_manifest_dict
-    person = cast(Person, request.state.person)
+    whois = actor or person
     if tgtproduct not in manifest["products"]:
         raise HTTPException(status_code=404, detail=f"Unknown product {tgtproduct}")
     if "api/v1/users" in tgtpath:
-        LOGGER.audit(f"User {person.callsign} (pk: {person.pk}) tried to access CRUD integration endpoint")  # type: ignore[attr-defined]
+        LOGGER.audit(f"User {whois.callsign} (pk: {whois.pk}) tried to access CRUD integration endpoint")  # type: ignore[attr-defined]
         raise HTTPException(status_code=403, detail="Accessing CRUD integration endpoints via proxy is forbidden")
     productconf = manifest["products"][tgtproduct]
     # We do not read the cert for these because it takes time and is not really needed
     user = UserCRUDRequest(uuid=str(person.pk), callsign=person.callsign, x509cert="")
     session = await get_session_winit()
-    session.headers.update(
-        {
-            "X-Rasenmaeher-Proxy": "productproxy",
-            "X-Proxy-Callsign": person.callsign,
-        }
-    )
+    headers = {
+        "X-Rasenmaeher-Proxy": "productproxy",
+        "X-Proxy-Callsign": person.callsign,
+    }
+    if actor:
+        headers["X-Proxy-Actor-Callsign"] = actor.callsign
+    session.headers.update(headers)
     async with session as client:
         url = f"{productconf['api']}{tgtpath}"
         LOGGER.debug(f"calling POST({url})")
@@ -283,3 +279,64 @@ async def get_product_proxy(
             headers=response.headers,
             content=await response.read(),
         )
+
+
+@router.get("/proxy/{tgtproduct}/{tgtpath:path}", dependencies=[Depends(ValidUser(auto_error=True))])
+async def get_product_proxy(
+    tgtproduct: str,
+    tgtpath: str,
+    request: Request,
+) -> Response:
+    """Proxy request to the product in any path, POSTing the user context"""
+    person = cast(Person, request.state.person)
+    return await _proxy_as(person, tgtproduct, tgtpath)
+
+
+@router.get(
+    "/proxy-as/{callsign}/{tgtproduct}/{tgtpath:path}",
+    dependencies=[Depends(ValidUser(auto_error=True, require_roles=["admin"]))],
+)
+async def get_product_proxy_as_service_user(
+    callsign: str,
+    tgtproduct: str,
+    tgtpath: str,
+    request: Request,
+) -> Response:
+    """Admin-only: proxy request to the product as a *service user* (eg. to download its TAK package).
+
+    Only works for service users, admins can not act on behalf of normal (human) users.
+    """
+    admin = cast(Person, request.state.person)
+    target: Person | None = None
+    try:
+        target = await Person.by_callsign(callsign)
+        if not await target.is_service_user():
+            target = None
+    except NotFound:
+        target = None
+    if target is None:
+        LOGGER.audit(  # type: ignore[attr-defined]
+            "Proxy-as denied - not an active service user",
+            extra=build_audit_extra(
+                action="product_proxy_as",
+                outcome="failure",
+                target=callsign,
+                request=request,
+                error_code="SERVICE_USER_NOT_FOUND",
+                product=tgtproduct,
+                path=tgtpath,
+            ),
+        )
+        raise HTTPException(status_code=404, detail="Service user not found")
+    LOGGER.audit(  # type: ignore[attr-defined]
+        "Proxy-as service user",
+        extra=build_audit_extra(
+            action="product_proxy_as",
+            outcome="success",
+            target=target.callsign,
+            request=request,
+            product=tgtproduct,
+            path=tgtpath,
+        ),
+    )
+    return await _proxy_as(target, tgtproduct, tgtpath, actor=admin)
