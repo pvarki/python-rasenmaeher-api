@@ -40,6 +40,11 @@ LOGGER = logging.getLogger(__name__)
 REVOCATION_KEY = "revocation"
 REVOCATION_LEASE_SECONDS = 120
 REVOCATION_GRACE_SECONDS = 30
+# Local-only role marking non-human accounts that admins create directly (no enrollment)
+# so they can download product bundles (eg. TAK packages) for devices/services.
+# Keycloak only syncs the "admin" role so this never leaves rmapi.
+SERVICE_ROLE = "service"
+SERVICE_EXTRA_KEY = "service_user"
 
 
 @dataclass
@@ -184,6 +189,38 @@ class Person(ORMBaseModel, table=True):
                 raise
             LOGGER.exception("Certificate creation failed for %s", callsign)
             raise BackendError(str(exc)) from exc
+
+    @classmethod
+    async def create_service_user(cls, callsign: str, description: str = "", created_by: str | None = None) -> "Person":
+        """Create a service user: a person with a cert but no enrollment, marked with SERVICE_ROLE.
+
+        The person and its role are committed in the same transaction.
+        """
+        extra: dict[str, Any] = {SERVICE_EXTRA_KEY: {"description": description, "created_by": created_by}}
+        with EngineWrapper.get_session() as session:
+            async with cls.issue_cert(session, callsign, extra, None) as person:
+                session.add(Role(user=person.pk, role=SERVICE_ROLE))
+                session.commit()
+            session.refresh(person)
+        return await person.complete_provisioning()
+
+    async def is_service_user(self) -> bool:
+        """Is this a service user (see create_service_user)"""
+        return await self.has_role(SERVICE_ROLE)
+
+    @property
+    def service_description(self) -> str:
+        """Description given when service user was created, empty if none or not service user"""
+        info = (self.extra or {}).get(SERVICE_EXTRA_KEY) or {}
+        return str(info.get("description") or "")
+
+    @classmethod
+    async def list_service_users(cls) -> AsyncGenerator["Person", None]:
+        """List active (not revoked) service users"""
+        async for person in cls.by_role(SERVICE_ROLE):
+            if person.deleted:
+                continue
+            yield person
 
     async def complete_provisioning(self) -> "Person":
         """Post creation actions, in separate method for readability"""

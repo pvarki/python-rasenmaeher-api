@@ -376,6 +376,19 @@ async def request_enrollment_promote(
         )
         raise HTTPException(status_code=404, detail="User not found") from exc
 
+    if await obj.is_service_user():
+        LOGGER.audit(  # type: ignore[attr-defined]
+            "User promotion failed - service user",
+            extra=build_audit_extra(
+                action="user_promote",
+                outcome="failure",
+                target=target_callsign,
+                request=request,
+                error_code="SERVICE_USER",
+            ),
+        )
+        raise HTTPException(status_code=400, detail="Service users can not be promoted to admin")
+
     role_added = await obj.assign_role(role="admin")
     if role_added:
         LOGGER.audit(  # type: ignore[attr-defined]
