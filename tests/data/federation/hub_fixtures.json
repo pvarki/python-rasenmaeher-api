@@ -1,0 +1,354 @@
+{
+  "_about": "Test data for the TAK federation contract with a Federation Hub. body_raw is the exact request body; token_claims.body_sha256 is its SHA-256. Time claims, iss, sub and nonce are omitted. DNs and host names are examples.",
+  "hub_outgoing": {
+    "method": "POST",
+    "path": "/api/v1/federation/tak/hub_outgoing",
+    "target": "quiet-lynx.example.org",
+    "body_raw": "{\"remote_base\":\"brave-otter.example.org\",\"hub_ca_fingerprint\":\"87:CE:2B:4A:EA:34:47:7C:4F:5C:A2:45:8F:69:F1:C0:1D:C2:BA:57:2B:AF:BA:51:EB:7C:E7:BD:C4:77:7A:56\"}",
+    "request": {
+      "remote_base": "brave-otter.example.org",
+      "hub_ca_fingerprint": "87:CE:2B:4A:EA:34:47:7C:4F:5C:A2:45:8F:69:F1:C0:1D:C2:BA:57:2B:AF:BA:51:EB:7C:E7:BD:C4:77:7A:56"
+    },
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:quiet-lynx.example.org",
+      "federation_action": "hub_outgoing",
+      "body_sha256": "aab77220ddc627811c59f3ffccc279b6c042bf27507473f811b8ec15513bceec",
+      "remote_base": "brave-otter.example.org"
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_outgoing",
+      "remote_base": "brave-otter.example.org",
+      "changed": true,
+      "display_name": "fedhub",
+      "address": "fedhub.brave-otter.example.org",
+      "port": 9102,
+      "protocol_version": 2,
+      "enabled": true,
+      "connection_status": "CONNECTING",
+      "hub_ca_fingerprint": "87:CE:2B:4A:EA:34:47:7C:4F:5C:A2:45:8F:69:F1:C0:1D:C2:BA:57:2B:AF:BA:51:EB:7C:E7:BD:C4:77:7A:56"
+    }
+  },
+  "state": {
+    "method": "GET",
+    "path": "/api/v1/federation/tak/state",
+    "target": "quiet-lynx.example.org",
+    "body_raw": "",
+    "request": null,
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:quiet-lynx.example.org",
+      "federation_action": "state",
+      "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "response": {
+      "success": true,
+      "operation": "state",
+      "hub": {
+        "display_name": "fedhub",
+        "address": "fedhub.brave-otter.example.org",
+        "port": 9102,
+        "enabled": true,
+        "status": "CONNECTED",
+        "last_error": ""
+      },
+      "federate": {
+        "id": "D9:0E:DE:AC:99:A3:D8:88:B7:A8:B8:1E:18:A4:7E:FB:3A:75:CD:CF:49:ED:C4:EA:01:A2:58:AA:4D:14:83:3D",
+        "inbound_groups": ["default"],
+        "outbound_groups": ["default"],
+        "federated_group_mapping": false,
+        "fallback_when_no_group_mappings": false,
+        "share_alerts": true
+      },
+      "ca_groups": [
+        {
+          "ca_fingerprint": "87:CE:2B:4A:EA:34:47:7C:4F:5C:A2:45:8F:69:F1:C0:1D:C2:BA:57:2B:AF:BA:51:EB:7C:E7:BD:C4:77:7A:56",
+          "group": "default",
+          "directions": ["INBOUND", "OUTBOUND"]
+        }
+      ]
+    }
+  },
+  "hub_trust": {
+    "method": "POST",
+    "path": "/api/v1/federation/fedhub/hub_trust",
+    "target": "brave-otter.example.org",
+    "body_raw": "{\"remote_base\":\"quiet-lynx.example.org\"}",
+    "request": {
+      "remote_base": "quiet-lynx.example.org"
+    },
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:brave-otter.example.org",
+      "federation_action": "hub_trust",
+      "body_sha256": "ab1b7a3a90a11909153621bbcf9c746adda3ea7142e6fb7ada45c8eb229e192c",
+      "remote_base": "quiet-lynx.example.org"
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_trust",
+      "remote_base": "quiet-lynx.example.org",
+      "changed": true,
+      "ca_fingerprint": "82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3",
+      "group_uid": "CN=quiet-lynx Intermediate CA,O=example-82a6adc7f44a9dd09c5d9a220b3d7594127069c9acfbfebb525c9e67279adce3",
+      "restart_required": true
+    }
+  },
+  "hub_restart": {
+    "method": "POST",
+    "path": "/api/v1/federation/fedhub/hub_restart",
+    "target": "brave-otter.example.org",
+    "body_raw": "{}",
+    "request": {},
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:brave-otter.example.org",
+      "federation_action": "hub_restart",
+      "body_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_restart",
+      "changed": true
+    }
+  },
+  "hub_policy": {
+    "method": "PUT",
+    "path": "/api/v1/federation/fedhub/hub_policy",
+    "target": "brave-otter.example.org",
+    "body_raw": "{\"policy_version\":42,\"nodes\":[{\"id\":\"pst\",\"ca_fingerprint\":\"3C:4A:0B:DE:FE:9E:B4:DD:31:88:84:69:B0:21:E3:8F:0C:17:77:A1:9C:66:11:B0:BC:75:23:44:D7:CC:30:C0\"},{\"id\":\"1k\",\"ca_fingerprint\":\"82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3\"}],\"edges\":[{\"from\":\"1k\",\"to\":\"pst\",\"groups\":\"all\"}]}",
+    "request": {
+      "policy_version": 42,
+      "nodes": [
+        {
+          "id": "pst",
+          "ca_fingerprint": "3C:4A:0B:DE:FE:9E:B4:DD:31:88:84:69:B0:21:E3:8F:0C:17:77:A1:9C:66:11:B0:BC:75:23:44:D7:CC:30:C0"
+        },
+        {
+          "id": "1k",
+          "ca_fingerprint": "82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3"
+        }
+      ],
+      "edges": [
+        {
+          "from": "1k",
+          "to": "pst",
+          "groups": "all"
+        }
+      ]
+    },
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:brave-otter.example.org",
+      "federation_action": "hub_policy",
+      "body_sha256": "35661f61385cfc702dc62d7d3e6dd19bdb5dcfe58c59cba98f0685b2128492eb",
+      "policy_version": 42
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_policy",
+      "policy_version": 42,
+      "changed": true
+    }
+  },
+  "hub_state": {
+    "method": "GET",
+    "path": "/api/v1/federation/fedhub/hub_state",
+    "target": "brave-otter.example.org",
+    "body_raw": "",
+    "request": null,
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:brave-otter.example.org",
+      "federation_action": "hub_state",
+      "body_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_state",
+      "policy_version": 42,
+      "hub_ca_fingerprint": "87:CE:2B:4A:EA:34:47:7C:4F:5C:A2:45:8F:69:F1:C0:1D:C2:BA:57:2B:AF:BA:51:EB:7C:E7:BD:C4:77:7A:56",
+      "nodes": [
+        {
+          "id": "pst",
+          "ca_fingerprint": "3C:4A:0B:DE:FE:9E:B4:DD:31:88:84:69:B0:21:E3:8F:0C:17:77:A1:9C:66:11:B0:BC:75:23:44:D7:CC:30:C0"
+        },
+        {
+          "id": "1k",
+          "ca_fingerprint": "82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3"
+        }
+      ],
+      "edges": [
+        {
+          "from": "1k",
+          "to": "pst",
+          "groups": "all"
+        }
+      ],
+      "known_cas": [
+        {
+          "ca_fingerprint": "87:CE:2B:4A:EA:34:47:7C:4F:5C:A2:45:8F:69:F1:C0:1D:C2:BA:57:2B:AF:BA:51:EB:7C:E7:BD:C4:77:7A:56",
+          "nickname": "",
+          "hub_group": true
+        },
+        {
+          "ca_fingerprint": "3C:4A:0B:DE:FE:9E:B4:DD:31:88:84:69:B0:21:E3:8F:0C:17:77:A1:9C:66:11:B0:BC:75:23:44:D7:CC:30:C0",
+          "nickname": "brave-otter",
+          "hub_group": false
+        },
+        {
+          "ca_fingerprint": "82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3",
+          "nickname": "quiet-lynx",
+          "hub_group": false
+        }
+      ],
+      "connections": [
+        {
+          "ca_fingerprint": "82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3",
+          "connection_id": "fedhub-aa0fd763c5b7e3dd9e5cb74569a72d50c6a9b9c7ce60340d49bf37654eb4f6df-2967c85d601b4caa8291e4e4530bc164",
+          "remote_server_id": "2967c85d601b4caa8291e4e4530bc164"
+        }
+      ]
+    }
+  },
+  "hub_disconnect": {
+    "method": "POST",
+    "path": "/api/v1/federation/fedhub/hub_disconnect",
+    "target": "brave-otter.example.org",
+    "body_raw": "{\"ca_fingerprint\":\"82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3\"}",
+    "request": {
+      "ca_fingerprint": "82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3"
+    },
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:brave-otter.example.org",
+      "federation_action": "hub_disconnect",
+      "body_sha256": "93a410c9b4cb2c7319d45e1ab65c0810345fc08ccbcd754d0063bcd27fd15883"
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_disconnect",
+      "changed": true,
+      "disconnected": 1
+    }
+  },
+  "hub_untrust": {
+    "method": "POST",
+    "path": "/api/v1/federation/fedhub/hub_untrust",
+    "target": "brave-otter.example.org",
+    "body_raw": "{\"ca_fingerprint\":\"82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3\"}",
+    "request": {
+      "ca_fingerprint": "82:A6:AD:C7:F4:4A:9D:D0:9C:5D:9A:22:0B:3D:75:94:12:70:69:C9:AC:FB:FE:BB:52:5C:9E:67:27:9A:DC:E3"
+    },
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:brave-otter.example.org",
+      "federation_action": "hub_untrust",
+      "body_sha256": "93a410c9b4cb2c7319d45e1ab65c0810345fc08ccbcd754d0063bcd27fd15883"
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_untrust",
+      "changed": true,
+      "restarted": true
+    }
+  },
+  "hub_outgoing_remove": {
+    "method": "POST",
+    "path": "/api/v1/federation/tak/hub_outgoing_remove",
+    "target": "quiet-lynx.example.org",
+    "body_raw": "{\"remote_base\":\"brave-otter.example.org\"}",
+    "request": {
+      "remote_base": "brave-otter.example.org"
+    },
+    "token_claims": {
+      "aud": "rasenmaeher:tak-federation:quiet-lynx.example.org",
+      "federation_action": "hub_outgoing_remove",
+      "body_sha256": "67ecbf27ce4cd07b9585a240d3fb46f21fdf5aa72dcee58439402b53e35f4b5e",
+      "remote_base": "brave-otter.example.org"
+    },
+    "response": {
+      "success": true,
+      "operation": "hub_outgoing_remove",
+      "remote_base": "brave-otter.example.org",
+      "changed": true
+    }
+  },
+  "errors": {
+    "hub_policy_unknown_ca": {
+      "status": 409,
+      "detail": {
+        "code": "ca_not_trusted",
+        "stage": "validate",
+        "message": "A policy node refers to a CA that the hub does not trust",
+        "may_have_changed": false
+      }
+    },
+    "hub_policy_group_list": {
+      "status": 422,
+      "detail": {
+        "code": "groups_not_supported",
+        "stage": "validate",
+        "message": "Only groups \"all\" is supported in this version",
+        "may_have_changed": false
+      }
+    },
+    "hub_outgoing_ca_mismatch": {
+      "status": 409,
+      "detail": {
+        "code": "hub_ca_mismatch",
+        "stage": "trust",
+        "message": "The downloaded hub CA does not match hub_ca_fingerprint",
+        "may_have_changed": false
+      }
+    },
+    "fedhub_missing": {
+      "status": 404,
+      "detail": {
+        "code": "fedhub_not_installed",
+        "stage": "dispatch",
+        "message": "This deployment has no Federation Hub",
+        "may_have_changed": false
+      }
+    }
+  },
+  "hub_v3_translation": {
+    "_about": "What fedhub sends to POST /api/saveFederationPolicy for hub_policy above. Verified format: Federation Hub 5.9-RELEASE-24.",
+    "name": "orchestrator-v42",
+    "version": "v3",
+    "policy": {
+      "entities": [
+        {
+          "id": "pst",
+          "type": "FederationGroup",
+          "displayName": "pst",
+          "name": "CN=brave-otter Intermediate CA,O=example-3c4a0bdefe9eb4dd31888469b021e38f0c1777a19c6611b0bc752344d7cc30c0",
+          "config": {
+            "enabled": true,
+            "interconnected": false,
+            "allowTokenAuth": false,
+            "tokenAuthDuration": 0
+          }
+        },
+        {
+          "id": "1k",
+          "type": "FederationGroup",
+          "displayName": "1k",
+          "name": "CN=quiet-lynx Intermediate CA,O=example-82a6adc7f44a9dd09c5d9a220b3d7594127069c9acfbfebb525c9e67279adce3",
+          "config": {
+            "enabled": true,
+            "interconnected": false,
+            "allowTokenAuth": false,
+            "tokenAuthDuration": 0
+          }
+        }
+      ],
+      "rules": [
+        {
+          "id": "1k_to_pst",
+          "name": "1k to pst",
+          "source": "1k",
+          "destination": "pst",
+          "filter": {
+            "groupsFilterType": "allgroups",
+            "allowedGroups": [],
+            "disallowedGroups": []
+          }
+        }
+      ]
+    }
+  }
+}
