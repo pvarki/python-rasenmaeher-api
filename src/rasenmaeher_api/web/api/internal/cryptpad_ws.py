@@ -4,7 +4,8 @@ WebKitGTK drops the client certificate request on a WebSocket, so the socket is
 served on ``<domain>`` without mTLS. ``ticket`` runs behind mTLS on
 ``cryptpad.<domain>/api/config`` and sets a short-lived JWT cookie; ``check``
 guards ``<domain>/cryptpad_websocket`` with that cookie and re-checks the
-certificate status on every connect.
+certificate status on every connect. ``status`` lets the CryptPad server recheck
+an open socket's certificate by serial.
 
 SECURITY: as in :mod:`callsign_validity`, the certificate header is trustworthy only
 because Traefik strips it on the entrypoint and sets it from the verified connection.
@@ -28,6 +29,7 @@ COOKIE_PATH = "/cryptpad_websocket"
 AUDIENCE = "cryptpad-ws"
 LIFETIME = 86400
 DOMAIN_RE = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
+SERIAL_RE = re.compile(r"[0-9]{1,49}")  # X.509 serials are at most 20 octets
 
 
 async def _is_good(serial: int) -> bool:
@@ -53,7 +55,13 @@ async def cryptpad_ws_ticket(
     if leaf is None or not callsign or not await _is_good(leaf.serial_number):
         return Response(status_code=403)
 
-    claims = {"sub": callsign, "serial": str(leaf.serial_number), "aud": AUDIENCE, "dom": domain}
+    claims = {
+        "sub": callsign,
+        "serial": str(leaf.serial_number),
+        "aud": AUDIENCE,
+        "dom": domain,
+        "na": int(leaf.not_valid_after_utc.timestamp()),
+    }
     token = Issuer.singleton().issue(claims, lifetime=LIFETIME)
     response = Response(status_code=200)
     response.set_cookie(
@@ -81,9 +89,23 @@ async def cryptpad_ws_check(
         claims = Verifier.singleton().decode(ticket, audience=AUDIENCE)
         serial = int(claims["serial"])
         domain = str(claims["dom"])
+        # tickets issued before "na" existed have none
+        not_after = int(claims["na"]) if "na" in claims else None
     except Exception:  # pylint: disable=broad-except
         LOGGER.info("cryptpad-ws ticket rejected", exc_info=True)
         return Response(status_code=403)
     if origin != f"https://cryptpad.{domain}" or not await _is_good(serial):
+        return Response(status_code=403)
+    # CryptPad rechecks open sockets with these instead of reconnecting them
+    headers = {"X-Cryptpad-Ws-Serial": str(serial)}
+    if not_after is not None:
+        headers["X-Cryptpad-Ws-Not-After"] = str(not_after)
+    return Response(status_code=200, headers=headers)
+
+
+@router.get("/status/{serial}")
+async def cryptpad_ws_status(serial: str) -> Response:
+    """200 if the certificate with this decimal serial is still GOOD, else 403"""
+    if not SERIAL_RE.fullmatch(serial) or not await _is_good(int(serial)):
         return Response(status_code=403)
     return Response(status_code=200)
