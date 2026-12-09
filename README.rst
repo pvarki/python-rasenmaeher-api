@@ -503,10 +503,11 @@ Authorization header takes precedence over cookies, including invalid/empty
 headers. Cookie clients must omit unusable headers. Optional JWT authentication
 returns ``None`` on invalid credentials; existing mTLS fallback remains usable.
 
-Federation Hub (proposed)
-^^^^^^^^^^^^^^^^^^^^^^^^^
+Federation Hub
+^^^^^^^^^^^^^^
 
-Status: proposal for review; not implemented. None of these routes exist yet.
+Status: RMAPI implements these routes. The takintegration and fedhub product
+operations behind them do not exist yet.
 
 This extension federates deployments through a TAK Federation Hub instead of
 direct TAK-to-TAK connections. One deployment, the hub deployment, runs the hub
@@ -518,8 +519,12 @@ lists, federation settings, hop limits and missions come later.
 
 Products and routes. The last path segment is the operation and the signed
 ``federation_action``. RMAPI dispatches each operation to one manifest product,
-as it does now. Without a ``fedhub`` product, every hub route returns 404
-``fedhub_not_installed``.
+as it does now: ``<product api>/api/v1/federation/<operation>`` with the same
+method and the validated body. Without a ``fedhub`` product, every hub route
+returns 404 ``fedhub_not_installed``. Product errors pass through only with
+these stages: ``authorize``, ``dispatch``, ``fetch_ca``, ``upload_ca``,
+``groups``, ``outgoing``, ``verify``, ``validate``, ``trust``, ``policy``,
+``restart``, ``state``, ``disconnect``, ``untrust`` and ``remove``.
 
 * ``tak`` (every deployment): ``POST /api/v1/federation/tak/hub_outgoing``,
   ``GET /api/v1/federation/tak/state`` and
@@ -537,9 +542,13 @@ Token changes for the new operations:
   reject it. ``federation_direction`` stays specific to ``trust``.
 * ``policy_version`` is required for ``hub_policy`` and must equal the body
   value.
-* Only a separately provisioned orchestrator key, for example
-  ``FEDERATION_JWT_PUBKEY_B64``, can sign them. Today any trusted signing key
-  can sign federation calls.
+* Only ``external.pub`` in the public key folder can sign them: the key that
+  ``EXTERNAL_JWT_PUBKEY_B64`` provisions. Other trusted keys, also RMAPI's own,
+  cannot. Without that file, the new routes return 503
+  ``trusted_keys_unavailable``. ``trust`` and ``outgoing`` still accept every
+  trusted key.
+* The hub deployment may name itself as the peer: its own TAK Server joins its
+  hub like every other deployment.
 
 Send the exact bytes that you hash::
 
