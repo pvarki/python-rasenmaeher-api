@@ -245,6 +245,34 @@ async def test_have_i_been_accepted_no_jwt(unauth_client_session: TestClient) ->
     assert resp.status_code == 403
 
 
+@pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(("decision", "accepted"), [("accept", True), ("lock", False)])
+async def test_have_i_been_accepted_after_decision(
+    tilauspalvelu_jwt_admin_client: TestClient, unauth_client: TestClient, decision: str, accepted: bool
+) -> None:
+    """Only an approved enrollment counts as accepted, a rejected one does not"""
+    admin = tilauspalvelu_jwt_admin_client
+    invite = await admin.post("/api/v1/enrollment/invitecode/create")
+    invite.raise_for_status()
+    callsign = f"Accepted_{decision}_{secrets.token_hex(4)}"
+    enrollment = await unauth_client.post(
+        "/api/v1/enrollment/invitecode/enroll",
+        json={"invite_code": invite.json()["invite_code"], "callsign": callsign},
+    )
+    enrollment.raise_for_status()
+    auth_header = {"Authorization": f"Bearer {enrollment.json()['jwt']}"}
+    url = "/api/v1/enrollment/have-i-been-accepted"
+
+    assert (await unauth_client.get(url, headers=auth_header)).json()["have_i_been_accepted"] is False
+    body = (
+        {"callsign": callsign, "approvecode": enrollment.json()["approvecode"]}
+        if decision == "accept"
+        else {"callsign": callsign, "lock_reason": "test"}
+    )
+    (await admin.post(f"/api/v1/enrollment/{decision}", json=body)).raise_for_status()
+    assert (await unauth_client.get(url, headers=auth_header)).json()["have_i_been_accepted"] is accepted
+
+
 # STATUS USER FOUND
 @pytest.mark.asyncio(loop_scope="session")
 async def test_status_koira(
@@ -772,6 +800,8 @@ async def test_acme_invite_enrollment(
     status = await unauth_client.get(status_url, headers=auth_header)
     assert status.json()["callsign"] == callsign
     assert status.json()["status"] == EnrollmentState.AWAITING_ACME
+    accepted = await unauth_client.get("/api/v1/enrollment/have-i-been-accepted", headers=auth_header)
+    assert accepted.json()["have_i_been_accepted"] is False
     record = await Enrollment.by_callsign(callsign)
     assert record.person is None
     assert record.csr is None
