@@ -15,7 +15,7 @@ from multikeyjwt import Issuer
 from multikeyjwt import config as jwtconfig
 
 from ....cert.acme import ACMEError
-from ....db import Enrollment, EnrollmentPool, Person, acme
+from ....db import Enrollment, EnrollmentPool, EnrollmentState, Person, acme
 from ....db.errors import BackendError, CallsignReserved, NotFound
 from ....rmsettings import RMSettings
 from ..acme.protocol import acme_url
@@ -165,12 +165,8 @@ async def request_have_i_been_accepted(
 
     enrollment = await Enrollment.by_callsign(callsign=request.state.mtls_or_jwt.userid)
 
-    # See state values in db/enrollment.py:EnrollmentState
-
-    if enrollment.decided_by:
-        return EnrollmentHaveIBeenAcceptedOut(have_i_been_accepted=True)
-
-    return EnrollmentHaveIBeenAcceptedOut(have_i_been_accepted=False)
+    # Rejected and AWAITING_ACME enrollments also have decided_by, but no certificate to fetch.
+    return EnrollmentHaveIBeenAcceptedOut(have_i_been_accepted=enrollment.state == EnrollmentState.APPROVED)
 
 
 @ENROLLMENT_ROUTER.get("/status", response_model=EnrollmentStatusOut, response_model_exclude_none=True)
