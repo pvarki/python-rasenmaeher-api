@@ -2423,7 +2423,7 @@ wheels = [
 
 [[package]]
 name = "rasenmaeher-api"
-version = "1.23.1+261206"
+version = "1.23.2+261206"
 source = { editable = "." }
 dependencies = [
     { name = "aiodns" },
